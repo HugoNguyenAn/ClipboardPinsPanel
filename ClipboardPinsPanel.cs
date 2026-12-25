@@ -30,14 +30,14 @@ using DrawingSize = System.Drawing.Size;
 [assembly: AssemblyTitle("Clipboard Pins Panel")]
 [assembly: AssemblyDescription("Windows 11 Win+V style Clipboard Pins & History panel (Win+V -> P / Win+Alt+V)")]
 [assembly: AssemblyProduct("Clipboard Pins Panel")]
-[assembly: AssemblyVersion("4.2.0.0")]
-[assembly: AssemblyFileVersion("4.2.0.0")]
+[assembly: AssemblyVersion("4.2.1.0")]
+[assembly: AssemblyFileVersion("4.2.1.0")]
 
 namespace ClipboardPinsPanel
 {
     static class AppInfo
     {
-        public const string Version = "4.2.0";
+        public const string Version = "4.2.1";
         public const string DisplayName = "Clipboard Pins Panel";
         public const string MutexName = "Local\\ClipboardPinsPanel_SingleInstance_v4";
         public const string AutoStartTaskName = "ClipboardPinsPanel_AutoStart";
@@ -1447,7 +1447,17 @@ namespace ClipboardPinsPanel
             try
             {
                 RefreshMenuChecks();
+                IntPtr menuHwnd = _trayMenu.Handle;
+                if (menuHwnd != IntPtr.Zero)
+                {
+                    Native.SetForegroundWindow(menuHwnd);
+                }
                 _trayMenu.Show(Cursor.Position);
+                if (menuHwnd != IntPtr.Zero)
+                {
+                    Native.SetForegroundWindow(menuHwnd);
+                    Native.PostMessage(menuHwnd, 0, IntPtr.Zero, IntPtr.Zero);
+                }
             }
             catch { }
         }

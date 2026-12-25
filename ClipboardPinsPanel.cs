@@ -10,6 +10,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -29,14 +30,14 @@ using DrawingSize = System.Drawing.Size;
 [assembly: AssemblyTitle("Clipboard Pins Panel")]
 [assembly: AssemblyDescription("Windows 11 Win+V style Clipboard Pins & History panel (Win+V -> P / Win+Alt+V)")]
 [assembly: AssemblyProduct("Clipboard Pins Panel")]
-[assembly: AssemblyVersion("4.0.1.0")]
-[assembly: AssemblyFileVersion("4.0.1.0")]
+[assembly: AssemblyVersion("4.1.0.0")]
+[assembly: AssemblyFileVersion("4.1.0.0")]
 
 namespace ClipboardPinsPanel
 {
     static class AppInfo
     {
-        public const string Version = "4.0.1";
+        public const string Version = "4.1.0";
         public const string DisplayName = "Clipboard Pins Panel";
         public const string MutexName = "Local\\ClipboardPinsPanel_SingleInstance_v4";
         public const string AutoStartTaskName = "ClipboardPinsPanel_AutoStart";
@@ -296,13 +297,426 @@ namespace ClipboardPinsPanel
     {
         public string Id;
         public bool IsPinned;
+        public bool IsLocalPin;
         public DateTimeOffset Timestamp;
         public string Preview;
         public string FullText;
         public string SearchText;
         public string KindTag;
+        public string FirstUrl;
         public Bitmap Thumbnail;
         public WinRTHistoryItem RawItem;
+    }
+
+    static class UrlHelper
+    {
+        private static readonly Regex UrlRegex = new Regex(
+            @"(?:https?://[^\s<>""'\]]+)|(?:\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/[^\s<>""'\]]*)?)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static string ExtractFirstUrl(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            MatchCollection matches = UrlRegex.Matches(text);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                string raw = matches[i].Value;
+                string cleaned = TrimTrailingPunctuation(raw);
+                if (cleaned.Length == 0) continue;
+                if (cleaned.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+                    cleaned = "https://" + cleaned;
+
+                Uri uri;
+                if (Uri.TryCreate(cleaned, UriKind.Absolute, out uri) && IsSafeHttpUri(uri))
+                    return uri.AbsoluteUri;
+            }
+            return null;
+        }
+
+        public static bool IsPureUrl(string text, string extractedUrl)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(extractedUrl)) return false;
+            string t = text.Trim();
+            if (t.Length == 0) return false;
+            for (int i = 0; i < t.Length; i++)
+            {
+                if (char.IsWhiteSpace(t[i])) return false;
+            }
+            if (t.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) t = "https://" + t;
+            Uri uri;
+            return Uri.TryCreate(t, UriKind.Absolute, out uri) && IsSafeHttpUri(uri);
+        }
+
+        public static bool IsSafeHttpUri(Uri uri)
+        {
+            if (uri == null) return false;
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (string.IsNullOrEmpty(uri.Host)) return false;
+            return uri.Host.IndexOf('.') >= 0 || string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string TrimTrailingPunctuation(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            int end = s.Length;
+            while (end > 0)
+            {
+                char c = s[end - 1];
+                if (c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '"' || c == '\'' || c == ']')
+                {
+                    end--;
+                    continue;
+                }
+                if (c == ')')
+                {
+                    int openCount = 0;
+                    int closeCount = 0;
+                    for (int i = 0; i < end; i++)
+                    {
+                        if (s[i] == '(') openCount++;
+                        else if (s[i] == ')') closeCount++;
+                    }
+                    if (closeCount > openCount)
+                    {
+                        end--;
+                        continue;
+                    }
+                }
+                break;
+            }
+            return s.Substring(0, end);
+        }
+
+        public static string ShortenForTooltip(string url, int maxLen)
+        {
+            if (string.IsNullOrEmpty(url)) return "";
+            if (url.Length <= maxLen) return url;
+            return url.Substring(0, Math.Max(8, maxLen - 1)) + "…";
+        }
+
+        public static bool OpenUrl(string url, out string error)
+        {
+            error = null;
+            Uri uri;
+            if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri) || !IsSafeHttpUri(uri))
+            {
+                error = "Liên kết không hợp lệ";
+                return false;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool RunSelfTest(out string detail)
+        {
+            string u1 = ExtractFirstUrl("Xem tai https://example.com/a_(b).");
+            string u2 = ExtractFirstUrl("Truy cap www.google.com/search?q=1, nhanh");
+            string u3 = ExtractFirstUrl("javascript:alert(1)");
+            string u4 = ExtractFirstUrl("file:///C:/Windows/System32/cmd.exe");
+            string u5 = ExtractFirstUrl("(https://example.com/wrap)");
+            bool pure1 = IsPureUrl("https://openai.com/index/", ExtractFirstUrl("https://openai.com/index/"));
+            bool pure2 = IsPureUrl("Link: https://openai.com", ExtractFirstUrl("Link: https://openai.com"));
+            bool ok = (u1 == "https://example.com/a_(b)")
+                && (u2 == "https://www.google.com/search?q=1")
+                && (u3 == null)
+                && (u4 == null)
+                && (u5 == "https://example.com/wrap")
+                && pure1
+                && !pure2;
+            detail = "u1=" + (u1 ?? "null") + ",u2=" + (u2 ?? "null") + ",u5=" + (u5 ?? "null") + ",js=" + (u3 ?? "null") + ",file=" + (u4 ?? "null") + ",pure=" + pure1 + "/" + pure2;
+            return ok;
+        }
+    }
+
+    sealed class LocalPinRecord
+    {
+        public string Id;
+        public DateTimeOffset Timestamp;
+        public string KindTag;
+        public string FullText;
+        public string Preview;
+    }
+
+    sealed class LocalPinStore
+    {
+        private readonly object _lock = new object();
+        private readonly string _dbPath;
+        private readonly string _thumbDir;
+        private readonly Dictionary<string, LocalPinRecord> _records = new Dictionary<string, LocalPinRecord>(StringComparer.OrdinalIgnoreCase);
+
+        public LocalPinStore() : this(GetDefaultDir()) { }
+
+        public LocalPinStore(string baseDir)
+        {
+            _dbPath = Path.Combine(baseDir, "local_pins.db");
+            _thumbDir = Path.Combine(baseDir, "pin_thumbs");
+        }
+
+        private static string GetDefaultDir()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ClipboardPinsPanel");
+        }
+
+        public int Count
+        {
+            get { lock (_lock) { return _records.Count; } }
+        }
+
+        public bool Contains(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            lock (_lock) { return _records.ContainsKey(id); }
+        }
+
+        public HashSet<string> GetIdSet()
+        {
+            lock (_lock) { return new HashSet<string>(_records.Keys, StringComparer.OrdinalIgnoreCase); }
+        }
+
+        public List<LocalPinRecord> GetSnapshot()
+        {
+            lock (_lock) { return _records.Values.ToList(); }
+        }
+
+        public void Load()
+        {
+            lock (_lock)
+            {
+                _records.Clear();
+                try
+                {
+                    if (!File.Exists(_dbPath)) return;
+                    string[] lines = File.ReadAllLines(_dbPath, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string line = lines[i];
+                        if (string.IsNullOrEmpty(line)) continue;
+                        string[] parts = line.Split('\t');
+                        if (parts.Length < 5) continue;
+                        string id = FromB64(parts[0]);
+                        long ticks;
+                        if (string.IsNullOrEmpty(id) || !long.TryParse(parts[1], out ticks)) continue;
+                        string kind = FromB64(parts[2]);
+                        string full = FromB64(parts[3]);
+                        string prev = FromB64(parts[4]);
+                        if (string.IsNullOrEmpty(kind)) kind = "TEXT";
+                        DateTimeOffset ts;
+                        try { ts = new DateTimeOffset(ticks, TimeSpan.Zero); }
+                        catch { ts = DateTimeOffset.UtcNow; }
+                        _records[id] = new LocalPinRecord
+                        {
+                            Id = id,
+                            Timestamp = ts,
+                            KindTag = kind,
+                            FullText = full ?? "",
+                            Preview = prev ?? ""
+                        };
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log("LocalPinStore Load error: " + ex.Message);
+                }
+            }
+        }
+
+        public void Upsert(ClipEntry entry, byte[] thumbPngBytes)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.Id)) return;
+            var rec = new LocalPinRecord
+            {
+                Id = entry.Id,
+                Timestamp = entry.Timestamp,
+                KindTag = entry.KindTag ?? "TEXT",
+                FullText = entry.FullText ?? "",
+                Preview = entry.Preview ?? ""
+            };
+            List<LocalPinRecord> snapshot;
+            lock (_lock)
+            {
+                _records[rec.Id] = rec;
+                snapshot = _records.Values.ToList();
+            }
+            string thumbPath = GetThumbPath(rec.Id);
+            Task.Run(() =>
+            {
+                SaveSnapshot(snapshot);
+                if (thumbPngBytes != null && thumbPngBytes.Length > 0)
+                {
+                    try
+                    {
+                        if (!Directory.Exists(_thumbDir)) Directory.CreateDirectory(_thumbDir);
+                        File.WriteAllBytes(thumbPath, thumbPngBytes);
+                    }
+                    catch (Exception ex) { Logger.Log("LocalPinStore SaveThumb error: " + ex.Message); }
+                }
+            });
+        }
+
+        public void Remove(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            List<LocalPinRecord> snapshot;
+            bool removed;
+            lock (_lock)
+            {
+                removed = _records.Remove(id);
+                snapshot = _records.Values.ToList();
+            }
+            if (!removed) return;
+            string thumbPath = GetThumbPath(id);
+            Task.Run(() =>
+            {
+                SaveSnapshot(snapshot);
+                try { if (File.Exists(thumbPath)) File.Delete(thumbPath); }
+                catch { }
+            });
+        }
+
+        public bool SaveSyncForTest()
+        {
+            List<LocalPinRecord> snapshot;
+            lock (_lock) { snapshot = _records.Values.ToList(); }
+            return SaveSnapshot(snapshot);
+        }
+
+        public void UpsertInMemory(ClipEntry entry)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.Id)) return;
+            lock (_lock)
+            {
+                _records[entry.Id] = new LocalPinRecord
+                {
+                    Id = entry.Id,
+                    Timestamp = entry.Timestamp,
+                    KindTag = entry.KindTag ?? "TEXT",
+                    FullText = entry.FullText ?? "",
+                    Preview = entry.Preview ?? ""
+                };
+            }
+        }
+
+        public Bitmap LoadThumbnail(string id)
+        {
+            try
+            {
+                string path = GetThumbPath(id);
+                if (!File.Exists(path)) return null;
+                byte[] bytes = File.ReadAllBytes(path);
+                using (var ms = new MemoryStream(bytes))
+                using (var img = Image.FromStream(ms))
+                {
+                    return new Bitmap(img);
+                }
+            }
+            catch { return null; }
+        }
+
+        private string GetThumbPath(string id)
+        {
+            var sb = new StringBuilder(id.Length + 4);
+            for (int i = 0; i < id.Length; i++)
+            {
+                char c = id[i];
+                if (char.IsLetterOrDigit(c) || c == '_') sb.Append(c);
+            }
+            if (sb.Length == 0) sb.Append("pin");
+            return Path.Combine(_thumbDir, sb.ToString() + ".png");
+        }
+
+        private bool SaveSnapshot(List<LocalPinRecord> snapshot)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(_dbPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                var sb = new StringBuilder();
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    var r = snapshot[i];
+                    sb.Append(ToB64(r.Id));
+                    sb.Append('\t');
+                    sb.Append(r.Timestamp.UtcTicks.ToString());
+                    sb.Append('\t');
+                    sb.Append(ToB64(r.KindTag));
+                    sb.Append('\t');
+                    sb.Append(ToB64(r.FullText));
+                    sb.Append('\t');
+                    sb.Append(ToB64(r.Preview));
+                    sb.AppendLine();
+                }
+                string tmp = _dbPath + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                if (File.Exists(_dbPath)) File.Delete(_dbPath);
+                File.Move(tmp, _dbPath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("LocalPinStore Save error: " + ex.Message);
+                return false;
+            }
+        }
+
+        private static string ToB64(string s)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? ""));
+        }
+
+        private static string FromB64(string b64)
+        {
+            if (string.IsNullOrEmpty(b64)) return "";
+            try { return Encoding.UTF8.GetString(Convert.FromBase64String(b64)); }
+            catch { return ""; }
+        }
+
+        public static bool RunSelfTest(out string detail)
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "cpp_pin_test_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var st = new LocalPinStore(tmpDir);
+                var e = new ClipEntry
+                {
+                    Id = "{11111111-2222-3333-4444-555555555555}",
+                    Timestamp = new DateTimeOffset(2026, 12, 26, 0, 0, 0, TimeSpan.Zero),
+                    KindTag = "LINK",
+                    FullText = "https://example.com/viết?a=1\nDòng 2",
+                    Preview = "https://example.com/viết?a=1"
+                };
+                st.UpsertInMemory(e);
+                bool saved = st.SaveSyncForTest();
+
+                var st2 = new LocalPinStore(tmpDir);
+                st2.Load();
+                var snap = st2.GetSnapshot();
+                bool loadedOk = saved && snap.Count == 1 && snap[0].FullText == e.FullText && snap[0].KindTag == "LINK";
+                detail = "saved=" + saved + ",count=" + snap.Count + ",match=" + loadedOk;
+                return loadedOk;
+            }
+            catch (Exception ex)
+            {
+                detail = "err=" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); }
+                catch { }
+            }
+        }
     }
 
     static class SelfTestRunner
@@ -409,7 +823,15 @@ namespace ClipboardPinsPanel
                     int ph = rc.Bottom - rc.Top;
                     bool sizeOk = pw >= (int)(320 * scale) && pw <= (int)(420 * scale) && ph >= (int)(300 * scale);
                     bool dpiOk = dpi >= 96;
-                    bool pinsOk = pinnedCount == diskPinned;
+                    int nativePins = app.CountNativePinnedItems();
+                    int localPins = app.CountLocalPins();
+                    bool pinsOk = (nativePins == diskPinned) && (pinnedCount >= nativePins);
+                    string urlTestDetail;
+                    bool urlTestOk = UrlHelper.RunSelfTest(out urlTestDetail);
+                    string localPinTestDetail;
+                    bool localPinTestOk = LocalPinStore.RunSelfTest(out localPinTestDetail);
+                    string rectsTestDetail;
+                    bool rectsTestOk = app.Panel.TestActionRectsNoOverlap(out rectsTestDetail);
                     bool hookOk = app.KeyboardHookHandle != IntPtr.Zero;
                     bool winEventOk = app.WinEventHookHandle != IntPtr.Zero;
 
@@ -418,6 +840,7 @@ namespace ClipboardPinsPanel
                     bool hiddenFinal = !Native.IsWindowVisible(app.Panel.Handle);
 
                     allOk = dpiOk && pinsOk && scrollOk && tabOk && searchOk && navOk && pGateOk
+                            && urlTestOk && localPinTestOk && rectsTestOk
                             && sizeOk && hookOk && panelVis && hiddenFinal && pngPinnedOk && pngRecentOk;
 
                     sb.AppendLine("SELF_TEST_RESULT=" + (allOk ? "PASS" : "FAIL"));
@@ -425,8 +848,11 @@ namespace ClipboardPinsPanel
                     sb.AppendLine("dpi=" + dpi + " scale=" + scale.ToString("0.00") + " ok=" + dpiOk);
                     sb.AppendLine("theme=" + (app.Panel.Theme.IsDark ? "Dark" : "Light"));
                     sb.AppendLine("panel_size=" + pw + "x" + ph + " ok=" + sizeOk);
-                    sb.AppendLine("pins_loaded=" + pinnedCount + "/" + diskPinned + " ok=" + pinsOk);
+                    sb.AppendLine("pins_loaded=" + pinnedCount + " (native=" + nativePins + "/" + diskPinned + ", local=" + localPins + ") ok=" + pinsOk);
                     sb.AppendLine("recent_loaded=" + recentCount + " bitmap_items=" + imgCount + " thumbs_loaded=" + app.CountLoadedThumbnails());
+                    sb.AppendLine("url_test=" + urlTestDetail + " ok=" + urlTestOk);
+                    sb.AppendLine("local_pin_store_test=" + localPinTestDetail + " ok=" + localPinTestOk);
+                    sb.AppendLine("action_rects_test=" + rectsTestDetail + " ok=" + rectsTestOk);
                     sb.AppendLine("show_ms=" + showSw.Elapsed.TotalMilliseconds.ToString("0.000"));
                     sb.AppendLine("scroll_test=before=" + beforeScroll + ",down=" + afterScrollDown + ",up=" + afterScrollUp + ",max=" + maxScroll + " ok=" + scrollOk);
                     sb.AppendLine("tab_test=recent=" + shownRecent + ",pinned=" + shownPinned + " ok=" + tabOk);
@@ -488,6 +914,7 @@ namespace ClipboardPinsPanel
         private readonly ToolStripMenuItem _miAutoStart;
 
         private readonly string _pinnedRoot;
+        private readonly LocalPinStore _localPins = new LocalPinStore();
         private FileSystemWatcher _pinWatcher;
         private readonly System.Windows.Forms.Timer _reloadDebounce;
         private readonly System.Windows.Forms.Timer _winVMonitorTimer;
@@ -533,8 +960,9 @@ namespace ClipboardPinsPanel
             _pinnedRoot = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Microsoft", "Windows", "Clipboard", "Pinned");
+            _localPins.Load();
 
-            _panel = new ClipboardPanelForm(_settings, OnItemAction, OnToggleMode, OnToggleKeepOpen, OnRefreshClick, OnResetPosition, () => HideAll("close button"));
+            _panel = new ClipboardPanelForm(_settings, OnItemAction, OnTogglePin, OnOpenUrl, OnToggleMode, OnToggleKeepOpen, OnRefreshClick, OnResetPosition, () => HideAll("close button"));
             var _ = _panel.Handle; // pre-create HWND for 0ms show
             _panel.ApplyThemeAndDpi();
             Native.ShowWindow(_panel.Handle, Native.SW_HIDE);
@@ -607,6 +1035,8 @@ namespace ClipboardPinsPanel
         }
         public void HideAllForTest() { HideAll("self-test"); }
         public int CountPinnedFoldersOnDisk() { return ReadPinnedGuidSet().Count; }
+        public int CountNativePinnedItems() { return _pinnedItems.Count(p => !p.IsLocalPin); }
+        public int CountLocalPins() { return _localPins.Count; }
         public int CountBitmapItems()
         {
             return _pinnedItems.Count(p => p.KindTag == "IMG") + _recentItems.Count(r => r.KindTag == "IMG");
@@ -1282,6 +1712,7 @@ namespace ClipboardPinsPanel
             try
             {
                 var pinnedIds = await Task.Run(() => ReadPinnedGuidSet());
+                var localPinIds = _localPins.GetIdSet();
                 WinRTHistoryItemsResult res = await AwaitOp<WinRTHistoryItemsResult>(WinRTClipboard.GetHistoryItemsAsync());
 
                 // Transient retry if Windows clipboard service was briefly busy
@@ -1299,16 +1730,29 @@ namespace ClipboardPinsPanel
                     foreach (var item in res.Items)
                     {
                         validIds.Add(item.Id);
-                        bool isPin = pinnedIds.Contains(item.Id);
-                        var entry = await BuildEntryAsync(item, isPin);
+                        bool isNativePin = pinnedIds.Contains(item.Id);
+                        bool isLocalPin = !isNativePin && localPinIds.Contains(item.Id);
+                        var entry = await BuildEntryAsync(item, isNativePin || isLocalPin);
                         if (entry != null)
                         {
-                            if (isPin) pinned.Add(entry);
+                            entry.IsLocalPin = isLocalPin;
+                            if (isNativePin || isLocalPin) pinned.Add(entry);
                             else recent.Add(entry);
                         }
                     }
 
-                    // Prune stale cached thumbnails
+                    // Restore any locally pinned items that rotated out of Windows' recent history
+                    var localRecords = _localPins.GetSnapshot();
+                    for (int i = 0; i < localRecords.Count; i++)
+                    {
+                        var rec = localRecords[i];
+                        if (validIds.Contains(rec.Id) || pinnedIds.Contains(rec.Id)) continue;
+                        validIds.Add(rec.Id);
+                        var restored = BuildEntryFromLocalRecord(rec);
+                        if (restored != null) pinned.Add(restored);
+                    }
+
+                    // Prune stale cached thumbnails (keep live + local pins)
                     lock (_thumbLock)
                     {
                         var stale = _thumbCache.Keys.Where(k => !validIds.Contains(k)).ToList();
@@ -1392,7 +1836,11 @@ namespace ClipboardPinsPanel
                 {
                     string text = await AwaitOp<string>(content.GetTextAsync());
                     entry.FullText = text ?? "";
-                    entry.KindTag = content.Contains(WinRTStandardDataFormats.Html) ? "HTML" : "TEXT";
+                    entry.FirstUrl = UrlHelper.ExtractFirstUrl(entry.FullText);
+                    if (entry.FirstUrl != null && UrlHelper.IsPureUrl(entry.FullText, entry.FirstUrl))
+                        entry.KindTag = "LINK";
+                    else
+                        entry.KindTag = content.Contains(WinRTStandardDataFormats.Html) ? "HTML" : "TEXT";
                     entry.Preview = MakePreview(entry.FullText);
                     entry.SearchText = entry.FullText.ToLowerInvariant();
                 }
@@ -1429,6 +1877,43 @@ namespace ClipboardPinsPanel
             }
             catch { }
             return entry;
+        }
+
+        private ClipEntry BuildEntryFromLocalRecord(LocalPinRecord rec)
+        {
+            if (rec == null || string.IsNullOrEmpty(rec.Id)) return null;
+            string url = UrlHelper.ExtractFirstUrl(rec.FullText);
+            string kind = rec.KindTag ?? "TEXT";
+            if (kind != "IMG" && kind != "FILES" && url != null && UrlHelper.IsPureUrl(rec.FullText, url))
+                kind = "LINK";
+
+            Bitmap thumb = null;
+            if (kind == "IMG")
+            {
+                lock (_thumbLock)
+                {
+                    if (!_thumbCache.TryGetValue(rec.Id, out thumb) || thumb == null)
+                    {
+                        thumb = _localPins.LoadThumbnail(rec.Id);
+                        if (thumb != null) _thumbCache[rec.Id] = thumb;
+                    }
+                }
+            }
+
+            return new ClipEntry
+            {
+                Id = rec.Id,
+                IsPinned = true,
+                IsLocalPin = true,
+                Timestamp = rec.Timestamp,
+                KindTag = kind,
+                FullText = rec.FullText ?? "",
+                Preview = string.IsNullOrEmpty(rec.Preview) ? MakePreview(rec.FullText) : rec.Preview,
+                SearchText = (rec.FullText ?? rec.Preview ?? "").ToLowerInvariant(),
+                FirstUrl = url,
+                Thumbnail = thumb,
+                RawItem = null
+            };
         }
 
         private async Task<Bitmap> GetOrLoadThumbnailAsync(string id, Windows.ApplicationModel.DataTransfer.DataPackageView content)
@@ -1581,10 +2066,95 @@ namespace ClipboardPinsPanel
             });
         }
 
+        private void OnTogglePin(ClipEntry entry)
+        {
+            if (entry == null) return;
+
+            if (entry.IsPinned && !entry.IsLocalPin)
+            {
+                _panel.ShowToast("Mục ghim từ Win+V gốc · Bỏ ghim trong Win+V", false);
+                return;
+            }
+
+            if (!entry.IsPinned)
+            {
+                byte[] thumbBytes = null;
+                if (entry.KindTag == "IMG" && entry.Thumbnail != null)
+                {
+                    try
+                    {
+                        using (var ms = new MemoryStream())
+                        {
+                            entry.Thumbnail.Save(ms, ImageFormat.Png);
+                            thumbBytes = ms.ToArray();
+                        }
+                    }
+                    catch { thumbBytes = null; }
+                }
+
+                entry.IsPinned = true;
+                entry.IsLocalPin = true;
+                _recentItems.Remove(entry);
+                if (!_pinnedItems.Contains(entry)) _pinnedItems.Add(entry);
+                _pinnedItems.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                _localPins.Upsert(entry, thumbBytes);
+
+                _panel.SetItems(_pinnedItems, _recentItems);
+                _miSummary.Text = "Đã ghim: " + _pinnedItems.Count + " · Gần đây: " + _recentItems.Count;
+                _tray.Text = "Clipboard Pins (" + _pinnedItems.Count + " ghim) · v" + AppInfo.Version;
+                _panel.ShowToast("✓ Đã ghim vào bảng Pin", false);
+                Logger.Log("Local pin added: " + entry.Id);
+            }
+            else
+            {
+                entry.IsPinned = false;
+                entry.IsLocalPin = false;
+                _pinnedItems.Remove(entry);
+                if (entry.RawItem != null && !_recentItems.Contains(entry))
+                {
+                    _recentItems.Add(entry);
+                    _recentItems.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                }
+                _localPins.Remove(entry.Id);
+
+                _panel.SetItems(_pinnedItems, _recentItems);
+                _miSummary.Text = "Đã ghim: " + _pinnedItems.Count + " · Gần đây: " + _recentItems.Count;
+                _tray.Text = "Clipboard Pins (" + _pinnedItems.Count + " ghim) · v" + AppInfo.Version;
+                _panel.ShowToast("✓ Đã bỏ ghim", false);
+                Logger.Log("Local pin removed: " + entry.Id);
+            }
+        }
+
+        private void OnOpenUrl(ClipEntry entry)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.FirstUrl)) return;
+            string err;
+            bool ok = UrlHelper.OpenUrl(entry.FirstUrl, out err);
+            if (!ok)
+            {
+                Logger.Log("OpenUrl failed: " + (err ?? "unknown"));
+                _panel.ShowToast("Không mở được liên kết: " + (err ?? "lỗi"), true);
+                return;
+            }
+            Logger.Log("Opened URL: " + UrlHelper.ShortenForTooltip(entry.FirstUrl, 80));
+            if (_settings.KeepOpen)
+            {
+                _panel.ShowToast("✓ Đã mở liên kết", false);
+            }
+            else
+            {
+                HideAll("url opened");
+            }
+        }
+
         private void OnShowFullPreview(ClipEntry entry)
         {
             if (entry == null) return;
-            _panel.OpenFullPreview(entry, (copyOnly) => OnItemAction(entry, copyOnly));
+            _panel.OpenFullPreview(
+                entry,
+                (copyOnly) => OnItemAction(entry, copyOnly),
+                () => OnOpenUrl(entry),
+                () => OnTogglePin(entry));
         }
 
         private void ExitApp()
@@ -1692,6 +2262,8 @@ namespace ClipboardPinsPanel
 
         private readonly AppSettings _settings;
         private readonly Action<ClipEntry, bool> _onItemAction;
+        private readonly Action<ClipEntry> _onTogglePin;
+        private readonly Action<ClipEntry> _onOpenUrl;
         private readonly Action _onToggleMode;
         private readonly Action _onToggleKeepOpen;
         private readonly Action _onRefresh;
@@ -1744,6 +2316,8 @@ namespace ClipboardPinsPanel
 
         // Context menu
         private readonly ContextMenuStrip _cardMenu;
+        private readonly ToolStripMenuItem _miMenuOpenUrl;
+        private readonly ToolStripMenuItem _miMenuPin;
         private ClipEntry _menuEntry;
 
         // Tooltip for header icon buttons
@@ -1797,6 +2371,8 @@ namespace ClipboardPinsPanel
         public ClipboardPanelForm(
             AppSettings settings,
             Action<ClipEntry, bool> onItemAction,
+            Action<ClipEntry> onTogglePin,
+            Action<ClipEntry> onOpenUrl,
             Action onToggleMode,
             Action onToggleKeepOpen,
             Action onRefresh,
@@ -1805,6 +2381,8 @@ namespace ClipboardPinsPanel
         {
             _settings = settings;
             _onItemAction = onItemAction;
+            _onTogglePin = onTogglePin;
+            _onOpenUrl = onOpenUrl;
             _onToggleMode = onToggleMode;
             _onToggleKeepOpen = onToggleKeepOpen;
             _onRefresh = onRefresh;
@@ -1853,8 +2431,12 @@ namespace ClipboardPinsPanel
             Controls.Add(_searchBox);
 
             _cardMenu = new ContextMenuStrip();
+            _miMenuOpenUrl = new ToolStripMenuItem("Mở liên kết (URL)", null, (s, e) => { if (_menuEntry != null) _onOpenUrl(_menuEntry); });
+            _miMenuPin = new ToolStripMenuItem("Ghim mục này", null, (s, e) => { if (_menuEntry != null) _onTogglePin(_menuEntry); });
             _cardMenu.Items.Add(new ToolStripMenuItem("Dán ngay", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, false); }));
             _cardMenu.Items.Add(new ToolStripMenuItem("Chỉ copy (không dán)", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, true); }));
+            _cardMenu.Items.Add(_miMenuOpenUrl);
+            _cardMenu.Items.Add(_miMenuPin);
             _cardMenu.Items.Add(new ToolStripMenuItem("Xem toàn bộ nội dung", null, (s, e) =>
             {
                 if (_menuEntry != null)
@@ -1863,6 +2445,33 @@ namespace ClipboardPinsPanel
                     if (h != null) h(_menuEntry);
                 }
             }));
+            _cardMenu.Opening += (s, e) =>
+            {
+                bool hasUrl = _menuEntry != null && !string.IsNullOrEmpty(_menuEntry.FirstUrl);
+                _miMenuOpenUrl.Visible = hasUrl;
+                if (_menuEntry == null)
+                {
+                    _miMenuPin.Visible = false;
+                }
+                else if (!_menuEntry.IsPinned)
+                {
+                    _miMenuPin.Visible = true;
+                    _miMenuPin.Enabled = true;
+                    _miMenuPin.Text = "Ghim mục này";
+                }
+                else if (_menuEntry.IsLocalPin)
+                {
+                    _miMenuPin.Visible = true;
+                    _miMenuPin.Enabled = true;
+                    _miMenuPin.Text = "Bỏ ghim mục này";
+                }
+                else
+                {
+                    _miMenuPin.Visible = true;
+                    _miMenuPin.Enabled = false;
+                    _miMenuPin.Text = "Ghim từ Win+V gốc";
+                }
+            };
 
             _toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
             _toastTimer.Tick += (s, e) => { _toastTimer.Stop(); _toastText = ""; Invalidate(); };
@@ -2149,7 +2758,7 @@ namespace ClipboardPinsPanel
             return _previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible && _previewForm.Bounds.Contains(screenPt);
         }
 
-        public void OpenFullPreview(ClipEntry entry, Action<bool> onAction)
+        public void OpenFullPreview(ClipEntry entry, Action<bool> onAction, Action onOpenUrl, Action onTogglePin)
         {
             if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Close();
 
@@ -2217,11 +2826,25 @@ namespace ClipboardPinsPanel
             var btnCopy = new Button { Text = "Chỉ copy", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.TextPrimary, FlatStyle = FlatStyle.Flat };
             btnCopy.FlatAppearance.BorderColor = _theme.CardBorder;
             btnCopy.Click += (s, e) => { onAction(true); f.Close(); };
+            bar.Controls.Add(btnPaste);
+            bar.Controls.Add(btnCopy);
+            if (!string.IsNullOrEmpty(entry.FirstUrl) && onOpenUrl != null)
+            {
+                var btnUrl = new Button { Text = "Mở liên kết", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.Accent, FlatStyle = FlatStyle.Flat };
+                btnUrl.FlatAppearance.BorderColor = _theme.Accent;
+                btnUrl.Click += (s, e) => { f.Close(); onOpenUrl(); };
+                bar.Controls.Add(btnUrl);
+            }
+            if ((!entry.IsPinned || entry.IsLocalPin) && onTogglePin != null)
+            {
+                var btnPin = new Button { Text = entry.IsPinned ? "Bỏ ghim" : "Ghim", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.TextPrimary, FlatStyle = FlatStyle.Flat };
+                btnPin.FlatAppearance.BorderColor = _theme.CardBorder;
+                btnPin.Click += (s, e) => { f.Close(); onTogglePin(); };
+                bar.Controls.Add(btnPin);
+            }
             var btnClose = new Button { Text = "Đóng", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.TextMuted, FlatStyle = FlatStyle.Flat };
             btnClose.FlatAppearance.BorderColor = _theme.CardBorder;
             btnClose.Click += (s, e) => f.Close();
-            bar.Controls.Add(btnPaste);
-            bar.Controls.Add(btnCopy);
             bar.Controls.Add(btnClose);
             layout.Controls.Add(bar, 0, 1);
 
@@ -2261,7 +2884,7 @@ namespace ClipboardPinsPanel
             {
                 g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
                 int maxTextH = (int)Math.Ceiling(_textFont.GetHeight(g) * 3.15);
-                int metaH = (int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4);
+                int metaH = Math.Max((int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4), S(20));
 
                 foreach (var entry in items)
                 {
@@ -2362,14 +2985,34 @@ namespace ClipboardPinsPanel
             return new Rectangle(Width - S(5) - thumbW, thumbY, thumbW, thumbH);
         }
 
-        private void GetCardActionRects(Rectangle drawnCard, out Rectangle copyRc, out Rectangle moreRc)
+        private void GetCardActionRects(Rectangle drawnCard, bool hasUrl, out Rectangle urlRc, out Rectangle pinRc, out Rectangle copyRc, out Rectangle moreRc)
         {
-            int btnW = S(44);
-            int btnH = S(19);
-            int moreW = S(24);
+            int btnH = S(20);
+            int iconW = S(22);
+            int copyW = S(38);
+            int gap = S(4);
             int y = drawnCard.Bottom - S(7) - btnH;
-            moreRc = new Rectangle(drawnCard.Right - S(8) - moreW, y, moreW, btnH);
-            copyRc = new Rectangle(moreRc.Left - S(4) - btnW, y, btnW, btnH);
+            pinRc = new Rectangle(drawnCard.Right - S(8) - iconW, y, iconW, btnH);
+            urlRc = hasUrl ? new Rectangle(pinRc.Left - gap - iconW, y, iconW, btnH) : Rectangle.Empty;
+            int leftAnchor = hasUrl ? urlRc.Left : pinRc.Left;
+            moreRc = new Rectangle(leftAnchor - gap - iconW, y, iconW, btnH);
+            copyRc = new Rectangle(moreRc.Left - gap - copyW, y, copyW, btnH);
+        }
+
+        public bool TestActionRectsNoOverlap(out string detail)
+        {
+            int cw = Math.Max(S(180), Width - S(12) * 2 - S(10));
+            var sampleCard = new Rectangle(S(12), S(100), cw, S(64));
+            Rectangle urlRc, pinRc, copyRc, moreRc;
+            GetCardActionRects(sampleCard, true, out urlRc, out pinRc, out copyRc, out moreRc);
+            bool inside = sampleCard.Contains(urlRc) && sampleCard.Contains(pinRc) && sampleCard.Contains(copyRc) && sampleCard.Contains(moreRc);
+            bool nonOverlap = !urlRc.IntersectsWith(pinRc) && !urlRc.IntersectsWith(moreRc) && !urlRc.IntersectsWith(copyRc)
+                && !pinRc.IntersectsWith(moreRc) && !pinRc.IntersectsWith(copyRc) && !moreRc.IntersectsWith(copyRc);
+            // Ensure room left of copyRc for kind tag + timestamp (approx 110 DIP from textX=card.Left+40)
+            int minLeft = sampleCard.Left + S(148);
+            bool fitsWithMeta = copyRc.Left >= minLeft;
+            detail = "cw=" + cw + ",copyL=" + copyRc.Left + ",minL=" + minLeft + ",inside=" + inside + ",noOv=" + nonOverlap;
+            return inside && nonOverlap && fitsWithMeta;
         }
 
         private void UpdateHoverFromCursor()
@@ -2418,12 +3061,17 @@ namespace ClipboardPinsPanel
                     idx = HitTestCard(pt);
                     if (idx >= 0)
                     {
-                        var r = _layouts[idx].Rect;
+                        var lay = _layouts[idx];
+                        var r = lay.Rect;
                         var drawn = new Rectangle(r.Left, _viewportTop + r.Top - _scrollOffset, r.Width, r.Height);
-                        Rectangle copyRc, moreRc;
-                        GetCardActionRects(drawn, out copyRc, out moreRc);
-                        if (copyRc.Contains(pt)) ctrl = "card_copy_" + idx;
+                        bool hasUrl = !string.IsNullOrEmpty(lay.Entry.FirstUrl);
+                        Rectangle urlRc, pinRc, copyRc, moreRc;
+                        GetCardActionRects(drawn, hasUrl, out urlRc, out pinRc, out copyRc, out moreRc);
+                        bool showPin = (_activeTab == PanelTab.Recent) || lay.Entry.IsLocalPin || (idx == _selectedIndex) || (idx == _hoverIndex);
+                        if (showPin && pinRc.Contains(pt)) ctrl = "card_pin_" + idx;
+                        else if (hasUrl && urlRc.Contains(pt)) ctrl = "card_url_" + idx;
                         else if (moreRc.Contains(pt)) ctrl = "card_more_" + idx;
+                        else if (copyRc.Contains(pt)) ctrl = "card_copy_" + idx;
                     }
                 }
             }
@@ -2451,6 +3099,25 @@ namespace ClipboardPinsPanel
             else if (ctrl == "refresh") tip = "Làm mới danh sách Clipboard";
             else if (ctrl == "close") tip = "Đóng (Esc)";
             else if (ctrl == "search_clear") tip = "Xóa tìm kiếm";
+            else if (ctrl.StartsWith("card_url_"))
+            {
+                int i;
+                if (int.TryParse(ctrl.Substring(9), out i) && i >= 0 && i < _layouts.Count && !string.IsNullOrEmpty(_layouts[i].Entry.FirstUrl))
+                    tip = "Mở liên kết: " + UrlHelper.ShortenForTooltip(_layouts[i].Entry.FirstUrl, 72);
+            }
+            else if (ctrl.StartsWith("card_pin_"))
+            {
+                int i;
+                if (int.TryParse(ctrl.Substring(9), out i) && i >= 0 && i < _layouts.Count)
+                {
+                    var en = _layouts[i].Entry;
+                    if (!en.IsPinned) tip = "Ghim mục này vào tab Đã ghim";
+                    else if (en.IsLocalPin) tip = "Bỏ ghim mục này";
+                    else tip = "Ghim từ Win+V gốc (bỏ ghim trong Win+V)";
+                }
+            }
+            else if (ctrl.StartsWith("card_copy_")) tip = "Chỉ copy (không dán)";
+            else if (ctrl.StartsWith("card_more_")) tip = "Xem toàn bộ nội dung";
             if (tip.Length == 0) _toolTip.SetToolTip(this, null);
             else _toolTip.SetToolTip(this, tip);
         }
@@ -2566,22 +3233,35 @@ namespace ClipboardPinsPanel
             int idx = HitTestCard(e.Location);
             if (idx >= 0 && idx < _layouts.Count)
             {
-                var r = _layouts[idx].Rect;
+                var lay = _layouts[idx];
+                var r = lay.Rect;
                 var drawn = new Rectangle(r.Left, _viewportTop + r.Top - _scrollOffset, r.Width, r.Height);
-                Rectangle copyRc, moreRc;
-                GetCardActionRects(drawn, out copyRc, out moreRc);
-                if (copyRc.Contains(e.Location))
+                bool hasUrl = !string.IsNullOrEmpty(lay.Entry.FirstUrl);
+                Rectangle urlRc, pinRc, copyRc, moreRc;
+                GetCardActionRects(drawn, hasUrl, out urlRc, out pinRc, out copyRc, out moreRc);
+                bool showPin = (_activeTab == PanelTab.Recent) || lay.Entry.IsLocalPin || (idx == _selectedIndex) || (idx == _hoverIndex);
+                if (showPin && pinRc.Contains(e.Location))
                 {
-                    _onItemAction(_layouts[idx].Entry, true);
+                    _onTogglePin(lay.Entry);
+                    return;
+                }
+                if (hasUrl && urlRc.Contains(e.Location))
+                {
+                    _onOpenUrl(lay.Entry);
                     return;
                 }
                 if (moreRc.Contains(e.Location))
                 {
                     var h = RequestPreviewSignal;
-                    if (h != null) h(_layouts[idx].Entry);
+                    if (h != null) h(lay.Entry);
                     return;
                 }
-                _onItemAction(_layouts[idx].Entry, false);
+                if (copyRc.Contains(e.Location))
+                {
+                    _onItemAction(lay.Entry, true);
+                    return;
+                }
+                _onItemAction(lay.Entry, false);
             }
         }
 
@@ -2756,7 +3436,7 @@ namespace ClipboardPinsPanel
                     // Content area
                     int textX = r.Left + innerPadX + S(28);
                     int textW = r.Width - innerPadX * 2 - S(28);
-                    int metaH = (int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4);
+                    int metaH = Math.Max((int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4), S(20));
                     int bodyMaxH = Math.Max(S(18), r.Height - innerPadY * 2 - metaH - S(4));
 
                     if (lay.Entry.KindTag == "IMG" && lay.Entry.Thumbnail != null)
@@ -2779,27 +3459,32 @@ namespace ClipboardPinsPanel
                             TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                     }
 
-                    // Bottom meta row
-                    int metaY = r.Bottom - innerPadY - metaH + S(2);
+                    // Bottom meta row (vertically aligned with card action buttons)
+                    int btnY = r.Bottom - S(7) - S(20);
+                    int tagH = S(16);
+                    int metaY = btnY + (S(20) - tagH) / 2;
+                    bool isLinkTag = (lay.Entry.KindTag == "LINK");
                     var tagSize = TextRenderer.MeasureText(g, lay.Entry.KindTag, _pillFont);
                     int tagW = tagSize.Width + S(8);
-                    var tagRc = new Rectangle(textX, metaY, tagW, S(16));
+                    var tagRc = new Rectangle(textX, metaY, tagW, tagH);
                     using (var tp = RoundedRect(tagRc, S(4)))
-                    using (var tbr = new SolidBrush(_theme.ChipBg))
+                    using (var tbr = new SolidBrush(isLinkTag ? _theme.AccentSoft : _theme.ChipBg))
                         g.FillPath(tbr, tp);
-                    TextRenderer.DrawText(g, lay.Entry.KindTag, _pillFont, tagRc, _theme.TextMuted,
+                    TextRenderer.DrawText(g, lay.Entry.KindTag, _pillFont, tagRc, isLinkTag ? _theme.Accent : _theme.TextMuted,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
                     string timeStr = lay.Entry.Timestamp.ToLocalTime().ToString("dd/MM HH:mm");
                     TextRenderer.DrawText(g, timeStr, _metaFont,
-                        new Rectangle(tagRc.Right + S(6), metaY, S(96), S(16)),
+                        new Rectangle(tagRc.Right + S(6), metaY, S(86), tagH),
                         _theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                    // Hover quick action buttons (Copy / More)
+                    // Action buttons (fixed positions: [Copy] [⋯] [↗ URL] [Pin])
+                    bool hasUrl = !string.IsNullOrEmpty(lay.Entry.FirstUrl);
+                    Rectangle urlRc, pinRc, copyRc, moreRc;
+                    GetCardActionRects(r, hasUrl, out urlRc, out pinRc, out copyRc, out moreRc);
+
                     if (isHover || isSel)
                     {
-                        Rectangle copyRc, moreRc;
-                        GetCardActionRects(r, out copyRc, out moreRc);
                         bool chov = (_hoverControl == "card_copy_" + i);
                         bool mhov = (_hoverControl == "card_more_" + i);
 
@@ -2814,6 +3499,31 @@ namespace ClipboardPinsPanel
                             g.FillPath(mbr, mp);
                         TextRenderer.DrawText(g, "⋯", _pillFont, moreRc, mhov ? _theme.Accent : _theme.TextPrimary,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    }
+
+                    // Open URL button: always subtly visible on cards containing a URL
+                    if (hasUrl)
+                    {
+                        bool uhov = (_hoverControl == "card_url_" + i);
+                        using (var up = RoundedRect(urlRc, S(4)))
+                        using (var ubr = new SolidBrush(uhov ? _theme.AccentSoft : _theme.ChipBg))
+                            g.FillPath(ubr, up);
+                        DrawOpenUrlIcon(g, urlRc, uhov ? _theme.Accent : (isHover || isSel ? _theme.TextPrimary : _theme.Accent));
+                    }
+
+                    // Pin / Unpin button: ALWAYS visible on Recent tab (Win+V style); visible on Pinned for local pins or hover
+                    bool showPin = (_activeTab == PanelTab.Recent) || lay.Entry.IsLocalPin || isHover || isSel;
+                    if (showPin)
+                    {
+                        bool phov = (_hoverControl == "card_pin_" + i);
+                        bool pinFilled = lay.Entry.IsLocalPin;
+                        bool pinNative = lay.Entry.IsPinned && !lay.Entry.IsLocalPin;
+                        Color pinBg = phov ? _theme.AccentSoft : _theme.ChipBg;
+                        Color pinFg = phov ? _theme.Accent : (pinFilled ? _theme.Accent : (pinNative ? _theme.TextMuted : (isHover || isSel ? _theme.TextPrimary : _theme.TextMuted)));
+                        using (var pp = RoundedRect(pinRc, S(4)))
+                        using (var pbr = new SolidBrush(pinBg))
+                            g.FillPath(pbr, pp);
+                        DrawPinIcon(g, pinRc, pinFg, pinFilled);
                     }
                 }
             }
@@ -2926,6 +3636,57 @@ namespace ClipboardPinsPanel
                     g.DrawLine(pen, cx - d, cy - d, cx + d, cy + d);
                     g.DrawLine(pen, cx + d, cy - d, cx - d, cy + d);
                 }
+            }
+        }
+
+        private void DrawPinIcon(Graphics g, Rectangle rc, Color fg, bool filled)
+        {
+            int cx = rc.Left + rc.Width / 2;
+            int cy = rc.Top + rc.Height / 2;
+            float pw = Math.Max(1.2f, 1.25f * _scale);
+            var headPts = new[]
+            {
+                new DrawingPoint(cx - S(3), cy - S(5)),
+                new DrawingPoint(cx + S(3), cy - S(5)),
+                new DrawingPoint(cx + S(4), cy + S(1)),
+                new DrawingPoint(cx - S(4), cy + S(1))
+            };
+            if (filled)
+            {
+                using (var br = new SolidBrush(fg))
+                    g.FillPolygon(br, headPts);
+            }
+            using (var pen = new Pen(fg, pw))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawPolygon(pen, headPts);
+                g.DrawLine(pen, cx - S(5), cy + S(1), cx + S(5), cy + S(1));
+                g.DrawLine(pen, cx, cy + S(1), cx, cy + S(6));
+            }
+        }
+
+        private void DrawOpenUrlIcon(Graphics g, Rectangle rc, Color fg)
+        {
+            int cx = rc.Left + rc.Width / 2;
+            int cy = rc.Top + rc.Height / 2;
+            float pw = Math.Max(1.2f, 1.25f * _scale);
+            using (var pen = new Pen(fg, pw))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                // Open box (bottom, left, top-left, right-bottom)
+                int l = cx - S(5), t = cy - S(4), r = cx + S(4), b = cy + S(5);
+                g.DrawLine(pen, cx, t, l, t);
+                g.DrawLine(pen, l, t, l, b);
+                g.DrawLine(pen, l, b, r, b);
+                g.DrawLine(pen, r, b, r, cy);
+                // Diagonal arrow pointing top-right
+                g.DrawLine(pen, cx - S(1), cy + S(1), cx + S(5), cy - S(5));
+                g.DrawLine(pen, cx + S(1), cy - S(5), cx + S(5), cy - S(5));
+                g.DrawLine(pen, cx + S(5), cy - S(5), cx + S(5), cy - S(1));
             }
         }
 

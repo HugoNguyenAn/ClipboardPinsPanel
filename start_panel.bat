@@ -18,7 +18,7 @@ schtasks /Run /TN "ClipboardPinsPanel_Run" >nul 2>&1
 if errorlevel 1 (
   start "" "%EXE%"
 )
-echo Da khoi dong Clipboard Pins Panel v4.1.0.
-echo Bam Win+V roi nhan P de mo Pin, hoac Win+Alt+V de mo truc tiep.
+echo Da khoi dong Clipboard Pins Panel v4.2.0.
+echo Click icon Taskbar/Khay he thong, thanh tab mep man hinh, Win+Alt+V, hoac Win+V roi P.
 timeout /t 2 >nul
 exit /b 0

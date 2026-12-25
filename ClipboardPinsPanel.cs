@@ -30,30 +30,33 @@ using DrawingSize = System.Drawing.Size;
 [assembly: AssemblyTitle("Clipboard Pins Panel")]
 [assembly: AssemblyDescription("Windows 11 Win+V style Clipboard Pins & History panel (Win+V -> P / Win+Alt+V)")]
 [assembly: AssemblyProduct("Clipboard Pins Panel")]
-[assembly: AssemblyVersion("4.1.0.0")]
-[assembly: AssemblyFileVersion("4.1.0.0")]
+[assembly: AssemblyVersion("4.2.0.0")]
+[assembly: AssemblyFileVersion("4.2.0.0")]
 
 namespace ClipboardPinsPanel
 {
     static class AppInfo
     {
-        public const string Version = "4.1.0";
+        public const string Version = "4.2.0";
         public const string DisplayName = "Clipboard Pins Panel";
         public const string MutexName = "Local\\ClipboardPinsPanel_SingleInstance_v4";
         public const string AutoStartTaskName = "ClipboardPinsPanel_AutoStart";
         public const string RunTaskName = "ClipboardPinsPanel_Run";
+        public const string ToggleMessageName = "ClipboardPinsPanel_Toggle_v4";
     }
 
     static class Program
     {
         private static Mutex _mutex;
         private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+        public static readonly uint WM_BROADCAST_TOGGLE = Native.RegisterWindowMessage(AppInfo.ToggleMessageName);
 
         [STAThread]
         static int Main(string[] args)
         {
             bool selfTest = args != null && args.Any(a => string.Equals(a, "--self-test", StringComparison.OrdinalIgnoreCase));
             bool dumpPreview = args != null && args.Any(a => string.Equals(a, "--dump-preview", StringComparison.OrdinalIgnoreCase));
+            bool toggleArg = args != null && args.Any(a => string.Equals(a, "--toggle", StringComparison.OrdinalIgnoreCase));
 
             if (!selfTest && !dumpPreview)
             {
@@ -61,7 +64,24 @@ namespace ClipboardPinsPanel
                 _mutex = new Mutex(true, AppInfo.MutexName, out createdNew);
                 if (!createdNew)
                 {
-                    Logger.Log("Another v" + AppInfo.Version + " instance already running. Exiting.");
+                    if (toggleArg && WM_BROADCAST_TOGGLE != 0)
+                    {
+                        IntPtr target = Native.FindWindow(null, AppInfo.DisplayName + " v" + AppInfo.Version);
+                        if (target != IntPtr.Zero)
+                        {
+                            bool posted = Native.PostMessage(target, (int)WM_BROADCAST_TOGGLE, IntPtr.Zero, IntPtr.Zero);
+                            Logger.Log("Sent toggle msg to HWND=0x" + target.ToInt64().ToString("X") + " ok=" + posted + " err=" + Marshal.GetLastWin32Error());
+                        }
+                        else
+                        {
+                            Native.PostMessage(Native.HWND_BROADCAST, (int)WM_BROADCAST_TOGGLE, IntPtr.Zero, IntPtr.Zero);
+                            Logger.Log("Sent toggle broadcast (FindWindow returned 0) to v" + AppInfo.Version);
+                        }
+                    }
+                    else
+                    {
+                        Logger.Log("Another v" + AppInfo.Version + " instance already running. Exiting.");
+                    }
                     return 0;
                 }
             }
@@ -84,7 +104,7 @@ namespace ClipboardPinsPanel
             }
 
             Logger.Log("Starting " + AppInfo.DisplayName + " v" + AppInfo.Version + " PID=" + Process.GetCurrentProcess().Id);
-            using (var app = new PinPanelApp(false))
+            using (var app = new PinPanelApp(false, toggleArg))
             {
                 Application.Run(app);
             }
@@ -126,6 +146,21 @@ namespace ClipboardPinsPanel
         ParallelWithWinV = 1
     }
 
+    enum MouseTriggerMode
+    {
+        Off = 0,
+        EdgeTab = 1,
+        HotCorner = 2
+    }
+
+    enum MouseTriggerAnchor
+    {
+        RightEdge = 0,
+        LeftEdge = 1,
+        TopRightCorner = 2,
+        BottomRightCorner = 3
+    }
+
     enum PanelTab
     {
         Pinned = 0,
@@ -139,6 +174,10 @@ namespace ClipboardPinsPanel
         public bool HasCustomPos = false;
         public int CustomX = 0;
         public int CustomY = 0;
+        public MouseTriggerMode MouseMode = MouseTriggerMode.EdgeTab;
+        public MouseTriggerAnchor MouseAnchor = MouseTriggerAnchor.RightEdge;
+        public bool EdgeTabHoverOpen = false;
+        public bool HideInFullscreen = true;
 
         private static string SettingsPath
         {
@@ -172,6 +211,10 @@ namespace ClipboardPinsPanel
                     else if (k == "has_pos" && bool.TryParse(v, out bv)) s.HasCustomPos = bv;
                     else if (k == "pos_x" && int.TryParse(v, out iv)) s.CustomX = iv;
                     else if (k == "pos_y" && int.TryParse(v, out iv)) s.CustomY = iv;
+                    else if (k == "mouse_mode" && int.TryParse(v, out iv) && iv >= 0 && iv <= 2) s.MouseMode = (MouseTriggerMode)iv;
+                    else if (k == "mouse_anchor" && int.TryParse(v, out iv) && iv >= 0 && iv <= 3) s.MouseAnchor = (MouseTriggerAnchor)iv;
+                    else if (k == "edge_hover_open" && bool.TryParse(v, out bv)) s.EdgeTabHoverOpen = bv;
+                    else if (k == "hide_fullscreen" && bool.TryParse(v, out bv)) s.HideInFullscreen = bv;
                 }
             }
             catch (Exception ex) { Logger.Log("Settings Load error: " + ex.Message); }
@@ -190,9 +233,178 @@ namespace ClipboardPinsPanel
                 sb.AppendLine("has_pos=" + HasCustomPos);
                 sb.AppendLine("pos_x=" + CustomX);
                 sb.AppendLine("pos_y=" + CustomY);
+                sb.AppendLine("mouse_mode=" + (int)MouseMode);
+                sb.AppendLine("mouse_anchor=" + (int)MouseAnchor);
+                sb.AppendLine("edge_hover_open=" + EdgeTabHoverOpen);
+                sb.AppendLine("hide_fullscreen=" + HideInFullscreen);
                 File.WriteAllText(SettingsPath, sb.ToString(), Encoding.UTF8);
             }
             catch (Exception ex) { Logger.Log("Settings Save error: " + ex.Message); }
+        }
+    }
+
+    sealed class PinOrderStore
+    {
+        private readonly object _lock = new object();
+        private readonly string _path;
+        private readonly List<string> _order = new List<string>();
+        private readonly Dictionary<string, int> _indexMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        public PinOrderStore() : this(Path.Combine(LocalPinStore.GetDefaultDir(), "pin_order.txt")) { }
+
+        public PinOrderStore(string path)
+        {
+            _path = path;
+            Load();
+        }
+
+        private void RebuildIndex()
+        {
+            _indexMap.Clear();
+            for (int i = 0; i < _order.Count; i++)
+                _indexMap[_order[i]] = i;
+        }
+
+        private void Load()
+        {
+            lock (_lock)
+            {
+                _order.Clear();
+                _indexMap.Clear();
+                try
+                {
+                    if (!File.Exists(_path)) return;
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var raw in File.ReadAllLines(_path, Encoding.UTF8))
+                    {
+                        var id = raw.Trim();
+                        if (id.Length > 0 && seen.Add(id)) _order.Add(id);
+                    }
+                    RebuildIndex();
+                }
+                catch (Exception ex) { Logger.Log("PinOrder Load error: " + ex.Message); }
+            }
+        }
+
+        private void SaveAsync()
+        {
+            string[] snapshot;
+            lock (_lock) { snapshot = _order.ToArray(); }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    lock (_lock)
+                    {
+                        string dir = Path.GetDirectoryName(_path);
+                        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                        File.WriteAllLines(_path, snapshot, Encoding.UTF8);
+                    }
+                }
+                catch (Exception ex) { Logger.Log("PinOrder Save error: " + ex.Message); }
+            });
+        }
+
+        public void ApplySort(List<ClipEntry> pinned)
+        {
+            if (pinned == null || pinned.Count <= 1) return;
+            lock (_lock)
+            {
+                pinned.Sort((a, b) =>
+                {
+                    int ia, ib;
+                    bool ha = _indexMap.TryGetValue(a.Id ?? "", out ia);
+                    bool hb = _indexMap.TryGetValue(b.Id ?? "", out ib);
+                    if (ha && hb) return ia.CompareTo(ib);
+                    if (ha) return -1;
+                    if (hb) return 1;
+                    return b.Timestamp.CompareTo(a.Timestamp);
+                });
+            }
+        }
+
+        public void MoveToTop(string id, List<ClipEntry> currentPinned)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            lock (_lock)
+            {
+                var ids = currentPinned.Where(p => p != null && !string.IsNullOrEmpty(p.Id)).Select(p => p.Id).ToList();
+                ids.RemoveAll(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase));
+                ids.Insert(0, id);
+                _order.Clear();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var s in ids) { if (seen.Add(s)) _order.Add(s); }
+                RebuildIndex();
+            }
+            ApplySort(currentPinned);
+            SaveAsync();
+        }
+
+        public void MoveToBottom(string id, List<ClipEntry> currentPinned)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            lock (_lock)
+            {
+                var ids = currentPinned.Where(p => p != null && !string.IsNullOrEmpty(p.Id)).Select(p => p.Id).ToList();
+                ids.RemoveAll(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase));
+                ids.Add(id);
+                _order.Clear();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var s in ids) { if (seen.Add(s)) _order.Add(s); }
+                RebuildIndex();
+            }
+            ApplySort(currentPinned);
+            SaveAsync();
+        }
+
+        public void Remove(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            bool changed;
+            lock (_lock)
+            {
+                changed = _order.RemoveAll(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase)) > 0;
+                if (changed) RebuildIndex();
+            }
+            if (changed) SaveAsync();
+        }
+
+        public static bool RunSelfTest(out string detail)
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "cpp_pinorder_test_" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                var store = new PinOrderStore(tmp);
+                var t0 = DateTimeOffset.UtcNow;
+                var list = new List<ClipEntry>
+                {
+                    new ClipEntry { Id = "A", Timestamp = t0.AddSeconds(3) },
+                    new ClipEntry { Id = "B", Timestamp = t0.AddSeconds(2) },
+                    new ClipEntry { Id = "C", Timestamp = t0.AddSeconds(1) }
+                };
+                store.MoveToTop("C", list);
+                bool topOk = list[0].Id == "C" && list[1].Id == "A" && list[2].Id == "B";
+                store.MoveToBottom("C", list);
+                bool botOk = list[0].Id == "A" && list[1].Id == "B" && list[2].Id == "C";
+                // Wait briefly for async save and verify reload
+                Thread.Sleep(150);
+                var reloaded = new PinOrderStore(tmp);
+                var list2 = new List<ClipEntry>
+                {
+                    new ClipEntry { Id = "C", Timestamp = t0.AddSeconds(10) },
+                    new ClipEntry { Id = "B", Timestamp = t0.AddSeconds(2) },
+                    new ClipEntry { Id = "A", Timestamp = t0.AddSeconds(1) },
+                    new ClipEntry { Id = "D", Timestamp = t0.AddSeconds(5) }
+                };
+                reloaded.ApplySort(list2);
+                bool reloadOk = list2[0].Id == "A" && list2[1].Id == "B" && list2[2].Id == "C" && list2[3].Id == "D";
+                detail = "top=" + topOk + ",bot=" + botOk + ",reload=" + reloadOk;
+                return topOk && botOk && reloadOk;
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
     }
 
@@ -462,7 +674,7 @@ namespace ClipboardPinsPanel
             _thumbDir = Path.Combine(baseDir, "pin_thumbs");
         }
 
-        private static string GetDefaultDir()
+        public static string GetDefaultDir()
         {
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -830,6 +1042,14 @@ namespace ClipboardPinsPanel
                     bool urlTestOk = UrlHelper.RunSelfTest(out urlTestDetail);
                     string localPinTestDetail;
                     bool localPinTestOk = LocalPinStore.RunSelfTest(out localPinTestDetail);
+                    string pinOrderDetail;
+                    bool pinOrderOk = PinOrderStore.RunSelfTest(out pinOrderDetail);
+                    string edgeTriggerDetail;
+                    bool edgeTriggerOk = app.EdgeTrigger.RunSelfTest(out edgeTriggerDetail);
+                    bool fsCheckOk = true;
+                    bool fsVal = false;
+                    try { fsVal = Native.IsForegroundFullscreen((uint)Process.GetCurrentProcess().Id); }
+                    catch { fsCheckOk = false; }
                     string rectsTestDetail;
                     bool rectsTestOk = app.Panel.TestActionRectsNoOverlap(out rectsTestDetail);
                     bool hookOk = app.KeyboardHookHandle != IntPtr.Zero;
@@ -840,7 +1060,7 @@ namespace ClipboardPinsPanel
                     bool hiddenFinal = !Native.IsWindowVisible(app.Panel.Handle);
 
                     allOk = dpiOk && pinsOk && scrollOk && tabOk && searchOk && navOk && pGateOk
-                            && urlTestOk && localPinTestOk && rectsTestOk
+                            && urlTestOk && localPinTestOk && pinOrderOk && edgeTriggerOk && fsCheckOk && rectsTestOk
                             && sizeOk && hookOk && panelVis && hiddenFinal && pngPinnedOk && pngRecentOk;
 
                     sb.AppendLine("SELF_TEST_RESULT=" + (allOk ? "PASS" : "FAIL"));
@@ -852,6 +1072,9 @@ namespace ClipboardPinsPanel
                     sb.AppendLine("recent_loaded=" + recentCount + " bitmap_items=" + imgCount + " thumbs_loaded=" + app.CountLoadedThumbnails());
                     sb.AppendLine("url_test=" + urlTestDetail + " ok=" + urlTestOk);
                     sb.AppendLine("local_pin_store_test=" + localPinTestDetail + " ok=" + localPinTestOk);
+                    sb.AppendLine("pin_order_test=" + pinOrderDetail + " ok=" + pinOrderOk);
+                    sb.AppendLine("edge_trigger_test=" + edgeTriggerDetail + " ok=" + edgeTriggerOk);
+                    sb.AppendLine("fullscreen_check=val=" + fsVal + " ok=" + fsCheckOk);
                     sb.AppendLine("action_rects_test=" + rectsTestDetail + " ok=" + rectsTestOk);
                     sb.AppendLine("show_ms=" + showSw.Elapsed.TotalMilliseconds.ToString("0.000"));
                     sb.AppendLine("scroll_test=before=" + beforeScroll + ",down=" + afterScrollDown + ",up=" + afterScrollUp + ",max=" + maxScroll + " ok=" + scrollOk);
@@ -912,14 +1135,29 @@ namespace ClipboardPinsPanel
         private readonly ToolStripMenuItem _miModeParallel;
         private readonly ToolStripMenuItem _miKeepOpen;
         private readonly ToolStripMenuItem _miAutoStart;
+        private readonly ToolStripMenuItem _miMouseOff;
+        private readonly ToolStripMenuItem _miMouseEdgeTab;
+        private readonly ToolStripMenuItem _miMouseHotCorner;
+        private readonly ToolStripMenuItem _miMouseHoverOpen;
+        private readonly ToolStripMenuItem _miMouseHideFs;
+        private readonly ToolStripMenuItem _miAnchorRight;
+        private readonly ToolStripMenuItem _miAnchorLeft;
+        private readonly ToolStripMenuItem _miAnchorTopRight;
+        private readonly ToolStripMenuItem _miAnchorBottomRight;
+        private readonly ContextMenuStrip _trayMenu;
 
         private readonly string _pinnedRoot;
         private readonly LocalPinStore _localPins = new LocalPinStore();
+        private readonly PinOrderStore _pinOrder = new PinOrderStore();
+        private readonly EdgeTriggerForm _edgeTrigger;
         private FileSystemWatcher _pinWatcher;
         private readonly System.Windows.Forms.Timer _reloadDebounce;
         private readonly System.Windows.Forms.Timer _winVMonitorTimer;
         private readonly System.Windows.Forms.Timer _topMostTimer;
+        private readonly System.Windows.Forms.Timer _fullscreenTimer;
         private int _topMostTicksLeft;
+        private uint _lastHideTick;
+        private bool _isFullscreenSuppressed;
 
         private bool _isLoading;
         private bool _reloadPending;
@@ -949,11 +1187,14 @@ namespace ClipboardPinsPanel
         public int PinnedCount { get { return _pinnedItems.Count; } }
         public int RecentCount { get { return _recentItems.Count; } }
         public ClipboardPanelForm Panel { get { return _panel; } }
+        public EdgeTriggerForm EdgeTrigger { get { return _edgeTrigger; } }
         public AppSettings Settings { get { return _settings; } }
         public IntPtr KeyboardHookHandle { get { return _kbHook; } }
         public IntPtr WinEventHookHandle { get { return _winEventHook; } }
 
-        public PinPanelApp(bool testMode)
+        public PinPanelApp(bool testMode) : this(testMode, false) { }
+
+        public PinPanelApp(bool testMode, bool showInitially)
         {
             _testMode = testMode;
             _settings = AppSettings.Load();
@@ -962,10 +1203,16 @@ namespace ClipboardPinsPanel
                 "Microsoft", "Windows", "Clipboard", "Pinned");
             _localPins.Load();
 
-            _panel = new ClipboardPanelForm(_settings, OnItemAction, OnTogglePin, OnOpenUrl, OnToggleMode, OnToggleKeepOpen, OnRefreshClick, OnResetPosition, () => HideAll("close button"));
+            _panel = new ClipboardPanelForm(_settings, OnItemAction, OnTogglePin, OnMovePinTop, OnMovePinBottom, OnOpenUrl, OnToggleMode, OnToggleKeepOpen, OnRefreshClick, OnResetPosition, () => HideAll("close button"));
             var _ = _panel.Handle; // pre-create HWND for 0ms show
             _panel.ApplyThemeAndDpi();
             Native.ShowWindow(_panel.Handle, Native.SW_HIDE);
+
+            if (Program.WM_BROADCAST_TOGGLE != 0)
+            {
+                try { Native.ChangeWindowMessageFilterEx(_panel.Handle, Program.WM_BROADCAST_TOGGLE, Native.MSGFLT_ALLOW, IntPtr.Zero); }
+                catch { }
+            }
 
             _panel.OpenFromWinVPSignal += OnOpenFromWinVP;
             _panel.OpenParallelSignal += OnOpenParallelFromWinV;
@@ -984,11 +1231,36 @@ namespace ClipboardPinsPanel
             _miKeepOpen = new ToolStripMenuItem("Giữ bảng mở sau khi dán", null, (s, e) => OnToggleKeepOpen());
             _miAutoStart = new ToolStripMenuItem("Tự chạy cùng Windows", null, (s, e) => OnToggleAutoStart());
 
+            _miMouseOff = new ToolStripMenuItem("Tắt", null, (s, e) => SetMouseTriggerMode(MouseTriggerMode.Off));
+            _miMouseEdgeTab = new ToolStripMenuItem("Thanh tab dính mép", null, (s, e) => SetMouseTriggerMode(MouseTriggerMode.EdgeTab));
+            _miMouseHotCorner = new ToolStripMenuItem("Hot Corner vô hình", null, (s, e) => SetMouseTriggerMode(MouseTriggerMode.HotCorner));
+            _miMouseHoverOpen = new ToolStripMenuItem("Rê là mở (cho Thanh tab)", null, (s, e) => OnToggleEdgeHoverOpen());
+            _miMouseHideFs = new ToolStripMenuItem("Tự ẩn khi toàn màn hình", null, (s, e) => OnToggleHideFullscreen());
+            _miAnchorRight = new ToolStripMenuItem("Vị trí: Mép phải", null, (s, e) => SetMouseAnchor(MouseTriggerAnchor.RightEdge));
+            _miAnchorLeft = new ToolStripMenuItem("Vị trí: Mép trái", null, (s, e) => SetMouseAnchor(MouseTriggerAnchor.LeftEdge));
+            _miAnchorTopRight = new ToolStripMenuItem("Vị trí: Góc trên phải", null, (s, e) => SetMouseAnchor(MouseTriggerAnchor.TopRightCorner));
+            _miAnchorBottomRight = new ToolStripMenuItem("Vị trí: Góc dưới phải", null, (s, e) => SetMouseAnchor(MouseTriggerAnchor.BottomRightCorner));
+
+            var mouseMenu = new ToolStripMenuItem("Mở bằng chuột");
+            mouseMenu.DropDownItems.Add(_miMouseOff);
+            mouseMenu.DropDownItems.Add(_miMouseEdgeTab);
+            mouseMenu.DropDownItems.Add(_miMouseHotCorner);
+            mouseMenu.DropDownItems.Add(new ToolStripSeparator());
+            mouseMenu.DropDownItems.Add(_miMouseHoverOpen);
+            mouseMenu.DropDownItems.Add(_miMouseHideFs);
+            mouseMenu.DropDownItems.Add(new ToolStripSeparator());
+            mouseMenu.DropDownItems.Add(_miAnchorRight);
+            mouseMenu.DropDownItems.Add(_miAnchorLeft);
+            mouseMenu.DropDownItems.Add(_miAnchorTopRight);
+            mouseMenu.DropDownItems.Add(_miAnchorBottomRight);
+
             var menu = new ContextMenuStrip();
+            _trayMenu = menu;
             menu.Opening += (s, e) => RefreshMenuChecks();
             menu.Items.Add(_miSummary);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("Mở bảng Pin ngay (Win+Alt+V)", null, (s, e) => OnToggleStandalone()));
+            menu.Items.Add(mouseMenu);
             menu.Items.Add(new ToolStripMenuItem("Tải lại ngay", null, (s, e) => ScheduleReload(10)));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_miModeP);
@@ -999,6 +1271,10 @@ namespace ClipboardPinsPanel
             menu.Items.Add(_miAutoStart);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("Thoát " + AppInfo.DisplayName + " v" + AppInfo.Version, null, (s, e) => ExitApp()));
+
+            _edgeTrigger = new EdgeTriggerForm(_settings, OnEdgeTriggerActivate, ShowTrayMenuAtCursor, () => _panel.Visible, () => unchecked((uint)Environment.TickCount - _lastHideTick));
+            var __ = _edgeTrigger.Handle;
+            _edgeTrigger.ApplySettings(false);
 
             _tray = new NotifyIcon
             {
@@ -1021,10 +1297,22 @@ namespace ClipboardPinsPanel
             _topMostTimer = new System.Windows.Forms.Timer { Interval = 80 };
             _topMostTimer.Tick += OnTopMostTimerTick;
 
+            _fullscreenTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _fullscreenTimer.Tick += OnFullscreenTimerTick;
+
             RefreshMenuChecks();
             SetupHooks();
             SetupWatchers();
             BeginLoadItems(false);
+            if (!_testMode)
+            {
+                _edgeTrigger.SyncVisibility(true);
+                _fullscreenTimer.Start();
+                if (showInitially)
+                {
+                    _panel.BeginInvoke((Action)(() => OnToggleStandalone()));
+                }
+            }
         }
 
         // --- Test helpers ---
@@ -1071,6 +1359,97 @@ namespace ClipboardPinsPanel
             _miModeParallel.Checked = (_settings.Mode == TriggerMode.ParallelWithWinV);
             _miKeepOpen.Checked = _settings.KeepOpen;
             _miAutoStart.Checked = IsAutoStartEnabled();
+
+            _miMouseOff.Checked = (_settings.MouseMode == MouseTriggerMode.Off);
+            _miMouseEdgeTab.Checked = (_settings.MouseMode == MouseTriggerMode.EdgeTab);
+            _miMouseHotCorner.Checked = (_settings.MouseMode == MouseTriggerMode.HotCorner);
+            _miMouseHoverOpen.Checked = _settings.EdgeTabHoverOpen;
+            _miMouseHideFs.Checked = _settings.HideInFullscreen;
+            _miAnchorRight.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.RightEdge);
+            _miAnchorLeft.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.LeftEdge);
+            _miAnchorTopRight.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.TopRightCorner);
+            _miAnchorBottomRight.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.BottomRightCorner);
+        }
+
+        private void SetMouseTriggerMode(MouseTriggerMode mode)
+        {
+            _settings.MouseMode = mode;
+            _settings.Save();
+            RefreshMenuChecks();
+            _edgeTrigger.ApplySettings(!_testMode && !_isFullscreenSuppressed);
+            string label = mode == MouseTriggerMode.Off ? "Đã tắt mở bằng chuột"
+                : mode == MouseTriggerMode.EdgeTab ? "Chuột: Thanh tab dính mép"
+                : "Chuột: Hot Corner vô hình";
+            _panel.ShowToast(label, false);
+            Logger.Log("MouseTriggerMode changed -> " + mode);
+        }
+
+        private void SetMouseAnchor(MouseTriggerAnchor anchor)
+        {
+            _settings.MouseAnchor = anchor;
+            _settings.Save();
+            RefreshMenuChecks();
+            _edgeTrigger.ApplySettings(!_testMode && !_isFullscreenSuppressed);
+            string label = anchor == MouseTriggerAnchor.RightEdge ? "Vị trí: Mép phải"
+                : anchor == MouseTriggerAnchor.LeftEdge ? "Vị trí: Mép trái"
+                : anchor == MouseTriggerAnchor.TopRightCorner ? "Vị trí: Góc trên phải"
+                : "Vị trí: Góc dưới phải";
+            _panel.ShowToast(label, false);
+            Logger.Log("MouseTriggerAnchor changed -> " + anchor);
+        }
+
+        private void OnToggleEdgeHoverOpen()
+        {
+            _settings.EdgeTabHoverOpen = !_settings.EdgeTabHoverOpen;
+            _settings.Save();
+            RefreshMenuChecks();
+            _panel.ShowToast(_settings.EdgeTabHoverOpen ? "Đã bật: Rê chuột là mở" : "Đã tắt: Click thanh tab để mở", false);
+        }
+
+        private void OnToggleHideFullscreen()
+        {
+            _settings.HideInFullscreen = !_settings.HideInFullscreen;
+            _settings.Save();
+            RefreshMenuChecks();
+            if (!_settings.HideInFullscreen) _isFullscreenSuppressed = false;
+            _edgeTrigger.SyncVisibility(!_testMode && !_isFullscreenSuppressed);
+            _panel.ShowToast(_settings.HideInFullscreen ? "Đã bật: Tự ẩn khi toàn màn hình" : "Đã tắt: Hiện cả khi toàn màn hình", false);
+        }
+
+        private void OnFullscreenTimerTick(object sender, EventArgs e)
+        {
+            if (_testMode || _settings.MouseMode == MouseTriggerMode.Off || !_settings.HideInFullscreen)
+            {
+                if (_isFullscreenSuppressed)
+                {
+                    _isFullscreenSuppressed = false;
+                    _edgeTrigger.SyncVisibility(!_testMode);
+                }
+                return;
+            }
+            bool fs = Native.IsForegroundFullscreen((uint)Process.GetCurrentProcess().Id);
+            if (fs != _isFullscreenSuppressed)
+            {
+                _isFullscreenSuppressed = fs;
+                _edgeTrigger.SyncVisibility(!fs);
+                Logger.Log("Fullscreen suppress -> " + fs);
+            }
+        }
+
+        private void OnEdgeTriggerActivate(bool fromHover)
+        {
+            if (fromHover && _panel.Visible) return;
+            OnToggleStandalone();
+        }
+
+        private void ShowTrayMenuAtCursor()
+        {
+            try
+            {
+                RefreshMenuChecks();
+                _trayMenu.Show(Cursor.Position);
+            }
+            catch { }
         }
 
         private void SetTriggerMode(TriggerMode mode)
@@ -1403,17 +1782,18 @@ namespace ClipboardPinsPanel
                 {
                     bool inPanel = _panel.Visible && _panel.Bounds.Contains(pt);
                     bool inPreview = _panel.IsPointInPreview(pt);
-                    if (_panel.Visible && !inPanel && !inPreview && !_settings.KeepOpen)
+                    bool inEdgeTrigger = _edgeTrigger != null && _edgeTrigger.Visible && _edgeTrigger.Bounds.Contains(pt);
+                    if (_panel.Visible && !inPanel && !inPreview && !inEdgeTrigger && !_settings.KeepOpen)
                     {
                         Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_HIDE_SIGNAL, IntPtr.Zero, IntPtr.Zero);
                     }
-                    else if (_panel.Visible && !inPanel && !inPreview && _panel.IsSearchFocused)
+                    else if (_panel.Visible && !inPanel && !inPreview && !inEdgeTrigger && _panel.IsSearchFocused)
                     {
                         Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(6), IntPtr.Zero);
                     }
 
                     // If user clicks outside Win+V popup (Wait: after 350ms grace period from opening Win+V)
-                    if (_winVOpen && !inPanel && !inPreview)
+                    if (_winVOpen && !inPanel && !inPreview && !inEdgeTrigger)
                     {
                         double ageMs = (Stopwatch.GetTimestamp() - _winVArmedTs) * 1000.0 / Stopwatch.Frequency;
                         if (ageMs > 350)
@@ -1631,6 +2011,7 @@ namespace ClipboardPinsPanel
             _topMostTimer.Stop();
             bool wasVis = _panel.Visible;
             _panel.HideFast();
+            if (wasVis) _lastHideTick = unchecked((uint)Environment.TickCount);
             RemoveMouseHookIfIdle();
             if (wasVis && !_testMode) Logger.Log("Hidden: " + reason);
         }
@@ -1775,7 +2156,7 @@ namespace ClipboardPinsPanel
 
             if (success)
             {
-                pinned.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                _pinOrder.ApplySort(pinned);
                 recent.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
 
                 _pinnedItems = pinned;
@@ -2066,13 +2447,43 @@ namespace ClipboardPinsPanel
             });
         }
 
+        private void OnMovePinTop(ClipEntry entry)
+        {
+            if (entry == null || !entry.IsPinned) return;
+            int idx = _pinnedItems.IndexOf(entry);
+            if (idx <= 0)
+            {
+                _panel.ShowToast("Mục này đang ở đầu danh sách", false);
+                return;
+            }
+            _pinOrder.MoveToTop(entry.Id, _pinnedItems);
+            _panel.SetItems(_pinnedItems, _recentItems);
+            _panel.ShowToast("↑ Đã đưa lên đầu danh sách ghim", false);
+            Logger.Log("Pin moved to top: " + entry.Id);
+        }
+
+        private void OnMovePinBottom(ClipEntry entry)
+        {
+            if (entry == null || !entry.IsPinned) return;
+            int idx = _pinnedItems.IndexOf(entry);
+            if (idx < 0 || idx >= _pinnedItems.Count - 1)
+            {
+                _panel.ShowToast("Mục này đang ở cuối danh sách", false);
+                return;
+            }
+            _pinOrder.MoveToBottom(entry.Id, _pinnedItems);
+            _panel.SetItems(_pinnedItems, _recentItems);
+            _panel.ShowToast("↓ Đã đưa xuống cuối danh sách ghim", false);
+            Logger.Log("Pin moved to bottom: " + entry.Id);
+        }
+
         private void OnTogglePin(ClipEntry entry)
         {
             if (entry == null) return;
 
             if (entry.IsPinned && !entry.IsLocalPin)
             {
-                _panel.ShowToast("Mục ghim từ Win+V gốc · Bỏ ghim trong Win+V", false);
+                OnMovePinTop(entry);
                 return;
             }
 
@@ -2096,7 +2507,7 @@ namespace ClipboardPinsPanel
                 entry.IsLocalPin = true;
                 _recentItems.Remove(entry);
                 if (!_pinnedItems.Contains(entry)) _pinnedItems.Add(entry);
-                _pinnedItems.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                _pinOrder.ApplySort(_pinnedItems);
                 _localPins.Upsert(entry, thumbBytes);
 
                 _panel.SetItems(_pinnedItems, _recentItems);
@@ -2110,6 +2521,7 @@ namespace ClipboardPinsPanel
                 entry.IsPinned = false;
                 entry.IsLocalPin = false;
                 _pinnedItems.Remove(entry);
+                _pinOrder.Remove(entry.Id);
                 if (entry.RawItem != null && !_recentItems.Contains(entry))
                 {
                     _recentItems.Add(entry);
@@ -2172,6 +2584,8 @@ namespace ClipboardPinsPanel
                 _winVMonitorTimer.Dispose();
                 _topMostTimer.Stop();
                 _topMostTimer.Dispose();
+                _fullscreenTimer.Stop();
+                _fullscreenTimer.Dispose();
                 _reloadDebounce.Stop();
                 _reloadDebounce.Dispose();
 
@@ -2208,6 +2622,7 @@ namespace ClipboardPinsPanel
 
                 _tray.Visible = false;
                 _tray.Dispose();
+                _edgeTrigger.Dispose();
                 _panel.Dispose();
             }
             base.Dispose(disposing);
@@ -2263,6 +2678,8 @@ namespace ClipboardPinsPanel
         private readonly AppSettings _settings;
         private readonly Action<ClipEntry, bool> _onItemAction;
         private readonly Action<ClipEntry> _onTogglePin;
+        private readonly Action<ClipEntry> _onMovePinTop;
+        private readonly Action<ClipEntry> _onMovePinBottom;
         private readonly Action<ClipEntry> _onOpenUrl;
         private readonly Action _onToggleMode;
         private readonly Action _onToggleKeepOpen;
@@ -2317,6 +2734,8 @@ namespace ClipboardPinsPanel
         // Context menu
         private readonly ContextMenuStrip _cardMenu;
         private readonly ToolStripMenuItem _miMenuOpenUrl;
+        private readonly ToolStripMenuItem _miMenuMoveTop;
+        private readonly ToolStripMenuItem _miMenuMoveBottom;
         private readonly ToolStripMenuItem _miMenuPin;
         private ClipEntry _menuEntry;
 
@@ -2372,6 +2791,8 @@ namespace ClipboardPinsPanel
             AppSettings settings,
             Action<ClipEntry, bool> onItemAction,
             Action<ClipEntry> onTogglePin,
+            Action<ClipEntry> onMovePinTop,
+            Action<ClipEntry> onMovePinBottom,
             Action<ClipEntry> onOpenUrl,
             Action onToggleMode,
             Action onToggleKeepOpen,
@@ -2382,6 +2803,8 @@ namespace ClipboardPinsPanel
             _settings = settings;
             _onItemAction = onItemAction;
             _onTogglePin = onTogglePin;
+            _onMovePinTop = onMovePinTop;
+            _onMovePinBottom = onMovePinBottom;
             _onOpenUrl = onOpenUrl;
             _onToggleMode = onToggleMode;
             _onToggleKeepOpen = onToggleKeepOpen;
@@ -2432,10 +2855,14 @@ namespace ClipboardPinsPanel
 
             _cardMenu = new ContextMenuStrip();
             _miMenuOpenUrl = new ToolStripMenuItem("Mở liên kết (URL)", null, (s, e) => { if (_menuEntry != null) _onOpenUrl(_menuEntry); });
+            _miMenuMoveTop = new ToolStripMenuItem("↑ Đưa lên đầu danh sách ghim", null, (s, e) => { if (_menuEntry != null) _onMovePinTop(_menuEntry); });
+            _miMenuMoveBottom = new ToolStripMenuItem("↓ Đưa xuống cuối danh sách ghim", null, (s, e) => { if (_menuEntry != null) _onMovePinBottom(_menuEntry); });
             _miMenuPin = new ToolStripMenuItem("Ghim mục này", null, (s, e) => { if (_menuEntry != null) _onTogglePin(_menuEntry); });
             _cardMenu.Items.Add(new ToolStripMenuItem("Dán ngay", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, false); }));
             _cardMenu.Items.Add(new ToolStripMenuItem("Chỉ copy (không dán)", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, true); }));
             _cardMenu.Items.Add(_miMenuOpenUrl);
+            _cardMenu.Items.Add(_miMenuMoveTop);
+            _cardMenu.Items.Add(_miMenuMoveBottom);
             _cardMenu.Items.Add(_miMenuPin);
             _cardMenu.Items.Add(new ToolStripMenuItem("Xem toàn bộ nội dung", null, (s, e) =>
             {
@@ -2449,6 +2876,9 @@ namespace ClipboardPinsPanel
             {
                 bool hasUrl = _menuEntry != null && !string.IsNullOrEmpty(_menuEntry.FirstUrl);
                 _miMenuOpenUrl.Visible = hasUrl;
+                int pIdx = (_menuEntry != null && _menuEntry.IsPinned) ? _pinnedItems.IndexOf(_menuEntry) : -1;
+                _miMenuMoveTop.Visible = pIdx > 0;
+                _miMenuMoveBottom.Visible = pIdx >= 0 && pIdx < _pinnedItems.Count - 1;
                 if (_menuEntry == null)
                 {
                     _miMenuPin.Visible = false;
@@ -3067,7 +3497,8 @@ namespace ClipboardPinsPanel
                         bool hasUrl = !string.IsNullOrEmpty(lay.Entry.FirstUrl);
                         Rectangle urlRc, pinRc, copyRc, moreRc;
                         GetCardActionRects(drawn, hasUrl, out urlRc, out pinRc, out copyRc, out moreRc);
-                        bool showPin = (_activeTab == PanelTab.Recent) || lay.Entry.IsLocalPin || (idx == _selectedIndex) || (idx == _hoverIndex);
+                        bool canMoveTop = (_activeTab == PanelTab.Pinned) && (_pinnedItems.IndexOf(lay.Entry) > 0);
+                        bool showPin = (_activeTab == PanelTab.Recent) || canMoveTop || lay.Entry.IsLocalPin;
                         if (showPin && pinRc.Contains(pt)) ctrl = "card_pin_" + idx;
                         else if (hasUrl && urlRc.Contains(pt)) ctrl = "card_url_" + idx;
                         else if (moreRc.Contains(pt)) ctrl = "card_more_" + idx;
@@ -3112,8 +3543,9 @@ namespace ClipboardPinsPanel
                 {
                     var en = _layouts[i].Entry;
                     if (!en.IsPinned) tip = "Ghim mục này vào tab Đã ghim";
-                    else if (en.IsLocalPin) tip = "Bỏ ghim mục này";
-                    else tip = "Ghim từ Win+V gốc (bỏ ghim trong Win+V)";
+                    else if (_pinnedItems.IndexOf(en) > 0) tip = "Đưa lên đầu danh sách ghim (chuột phải để đổi chỗ / bỏ ghim)";
+                    else if (en.IsLocalPin) tip = "Đang ở đầu · Bấm để bỏ ghim";
+                    else tip = "Ghim từ Win+V gốc";
                 }
             }
             else if (ctrl.StartsWith("card_copy_")) tip = "Chỉ copy (không dán)";
@@ -3239,10 +3671,12 @@ namespace ClipboardPinsPanel
                 bool hasUrl = !string.IsNullOrEmpty(lay.Entry.FirstUrl);
                 Rectangle urlRc, pinRc, copyRc, moreRc;
                 GetCardActionRects(drawn, hasUrl, out urlRc, out pinRc, out copyRc, out moreRc);
-                bool showPin = (_activeTab == PanelTab.Recent) || lay.Entry.IsLocalPin || (idx == _selectedIndex) || (idx == _hoverIndex);
+                bool canMoveTop = (_activeTab == PanelTab.Pinned) && (_pinnedItems.IndexOf(lay.Entry) > 0);
+                bool showPin = (_activeTab == PanelTab.Recent) || canMoveTop || lay.Entry.IsLocalPin;
                 if (showPin && pinRc.Contains(e.Location))
                 {
-                    _onTogglePin(lay.Entry);
+                    if (canMoveTop) _onMovePinTop(lay.Entry);
+                    else _onTogglePin(lay.Entry);
                     return;
                 }
                 if (hasUrl && urlRc.Contains(e.Location))
@@ -3511,19 +3945,22 @@ namespace ClipboardPinsPanel
                         DrawOpenUrlIcon(g, urlRc, uhov ? _theme.Accent : (isHover || isSel ? _theme.TextPrimary : _theme.Accent));
                     }
 
-                    // Pin / Unpin button: ALWAYS visible on Recent tab (Win+V style); visible on Pinned for local pins or hover
-                    bool showPin = (_activeTab == PanelTab.Recent) || lay.Entry.IsLocalPin || isHover || isSel;
+                    // Pin / Move-to-Top button:
+                    // - Recent tab: always visible pushpin to pin locally
+                    // - Pinned tab: ↑ move-to-top (0ms instant reorder) for items below #1; filled pin on #1 local pin; hidden on #1 native pin
+                    bool canMoveTop = (_activeTab == PanelTab.Pinned) && (_pinnedItems.IndexOf(lay.Entry) > 0);
+                    bool showPin = (_activeTab == PanelTab.Recent) || canMoveTop || lay.Entry.IsLocalPin;
                     if (showPin)
                     {
                         bool phov = (_hoverControl == "card_pin_" + i);
-                        bool pinFilled = lay.Entry.IsLocalPin;
-                        bool pinNative = lay.Entry.IsPinned && !lay.Entry.IsLocalPin;
+                        bool pinFilled = lay.Entry.IsLocalPin && !canMoveTop;
                         Color pinBg = phov ? _theme.AccentSoft : _theme.ChipBg;
-                        Color pinFg = phov ? _theme.Accent : (pinFilled ? _theme.Accent : (pinNative ? _theme.TextMuted : (isHover || isSel ? _theme.TextPrimary : _theme.TextMuted)));
+                        Color pinFg = phov ? _theme.Accent : (pinFilled ? _theme.Accent : (isHover || isSel ? _theme.TextPrimary : _theme.TextMuted));
                         using (var pp = RoundedRect(pinRc, S(4)))
                         using (var pbr = new SolidBrush(pinBg))
                             g.FillPath(pbr, pp);
-                        DrawPinIcon(g, pinRc, pinFg, pinFilled);
+                        if (canMoveTop) DrawMoveTopIcon(g, pinRc, pinFg);
+                        else DrawPinIcon(g, pinRc, pinFg, pinFilled);
                     }
                 }
             }
@@ -3667,6 +4104,25 @@ namespace ClipboardPinsPanel
             }
         }
 
+        private void DrawMoveTopIcon(Graphics g, Rectangle rc, Color fg)
+        {
+            int cx = rc.Left + rc.Width / 2;
+            int cy = rc.Top + rc.Height / 2;
+            float pw = Math.Max(1.3f, 1.35f * _scale);
+            using (var pen = new Pen(fg, pw))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                // Top bar
+                g.DrawLine(pen, cx - S(4), cy - S(5), cx + S(4), cy - S(5));
+                // Up arrow shaft & head
+                g.DrawLine(pen, cx, cy + S(5), cx, cy - S(2));
+                g.DrawLine(pen, cx - S(4), cy + S(1), cx, cy - S(2));
+                g.DrawLine(pen, cx + S(4), cy + S(1), cx, cy - S(2));
+            }
+        }
+
         private void DrawOpenUrlIcon(Graphics g, Rectangle rc, Color fg)
         {
             int cx = rc.Left + rc.Width / 2;
@@ -3730,6 +4186,12 @@ namespace ClipboardPinsPanel
 
         protected override void WndProc(ref Message m)
         {
+            if (Program.WM_BROADCAST_TOGGLE != 0 && m.Msg == (int)Program.WM_BROADCAST_TOGGLE)
+            {
+                var h = ToggleStandaloneSignal;
+                if (h != null) h();
+                return;
+            }
             if (m.Msg == WM_OPEN_FROM_WINV_P) { var h = OpenFromWinVPSignal; if (h != null) h(); return; }
             if (m.Msg == WM_OPEN_PARALLEL) { var h = OpenParallelSignal; if (h != null) h(); return; }
             if (m.Msg == WM_TOGGLE_STANDALONE) { var h = ToggleStandaloneSignal; if (h != null) h(); return; }
@@ -3772,6 +4234,226 @@ namespace ClipboardPinsPanel
                 _cardMenu.Dispose();
                 if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Dispose();
                 DisposeFonts();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    sealed class EdgeTriggerForm : Form
+    {
+        private readonly AppSettings _settings;
+        private readonly Action<bool> _onActivate;
+        private readonly Action _onRightClick;
+        private readonly Func<bool> _isPanelVisible;
+        private readonly Func<uint> _msSinceHide;
+        private readonly System.Windows.Forms.Timer _hoverTimer;
+        private readonly ToolTip _toolTip;
+        private FluentTheme _theme = FluentTheme.ReadSystemTheme();
+        private float _scale = 1f;
+        private bool _hovering;
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        public EdgeTriggerForm(AppSettings settings, Action<bool> onActivate, Action onRightClick, Func<bool> isPanelVisible, Func<uint> msSinceHide)
+        {
+            _settings = settings;
+            _onActivate = onActivate;
+            _onRightClick = onRightClick;
+            _isPanelVisible = isPanelVisible;
+            _msSinceHide = msSinceHide;
+
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            Text = "Clipboard Pins Trigger";
+            Opacity = 0.55;
+            Cursor = Cursors.Hand;
+
+            _hoverTimer = new System.Windows.Forms.Timer { Interval = 150 };
+            _hoverTimer.Tick += (s, e) =>
+            {
+                _hoverTimer.Stop();
+                if (!_hovering) return;
+                if (_isPanelVisible()) return;
+                if (_msSinceHide() < 450) return;
+                _onActivate(true);
+            };
+
+            _toolTip = new ToolTip { InitialDelay = 400, ReshowDelay = 120, AutoPopDelay = 4000 };
+            _toolTip.SetToolTip(this, "Clipboard Pins Panel (Click trái: mở/đóng · Click phải: tùy chỉnh)");
+
+            MouseEnter += (s, e) =>
+            {
+                _hovering = true;
+                ApplyOpacity();
+                Invalidate();
+                bool hoverEnabled = (_settings.MouseMode == MouseTriggerMode.HotCorner) || _settings.EdgeTabHoverOpen;
+                if (hoverEnabled && !_isPanelVisible() && _msSinceHide() >= 450)
+                {
+                    _hoverTimer.Stop();
+                    _hoverTimer.Start();
+                }
+            };
+            MouseLeave += (s, e) =>
+            {
+                _hovering = false;
+                _hoverTimer.Stop();
+                ApplyOpacity();
+                Invalidate();
+            };
+            MouseUp += (s, e) =>
+            {
+                _hoverTimer.Stop();
+                if (e.Button == MouseButtons.Left) _onActivate(false);
+                else if (e.Button == MouseButtons.Right) _onRightClick();
+            };
+        }
+
+        private int S(int dip)
+        {
+            return Math.Max(1, (int)Math.Round(dip * _scale));
+        }
+
+        private void ApplyOpacity()
+        {
+            if (_settings.MouseMode == MouseTriggerMode.HotCorner)
+            {
+                Opacity = _hovering ? 0.55 : 0.01;
+            }
+            else
+            {
+                Opacity = _hovering ? 0.96 : 0.55;
+            }
+        }
+
+        public Rectangle ComputeAnchorBounds(MouseTriggerAnchor anchor, MouseTriggerMode mode, Rectangle workArea, float scale)
+        {
+            int scLong = Math.Max(24, (int)Math.Round((mode == MouseTriggerMode.HotCorner ? 44 : 88) * scale));
+            int scThin = Math.Max(5, (int)Math.Round((mode == MouseTriggerMode.HotCorner ? 10 : (_hovering ? 10 : 6)) * scale));
+            int cornerSize = Math.Max(14, (int)Math.Round((mode == MouseTriggerMode.HotCorner ? 20 : 12) * scale));
+            int cornerSpan = Math.Max(32, (int)Math.Round((mode == MouseTriggerMode.HotCorner ? 40 : 48) * scale));
+            int margin = Math.Max(8, (int)Math.Round(12 * scale));
+
+            if (anchor == MouseTriggerAnchor.LeftEdge)
+            {
+                int y = workArea.Top + Math.Max(0, (workArea.Height - scLong) / 2);
+                return new Rectangle(workArea.Left, y, scThin, scLong);
+            }
+            if (anchor == MouseTriggerAnchor.TopRightCorner)
+            {
+                if (mode == MouseTriggerMode.HotCorner)
+                    return new Rectangle(workArea.Right - cornerSize, workArea.Top, cornerSize, cornerSize);
+                return new Rectangle(workArea.Right - cornerSpan - margin, workArea.Top, cornerSpan, scThin);
+            }
+            if (anchor == MouseTriggerAnchor.BottomRightCorner)
+            {
+                if (mode == MouseTriggerMode.HotCorner)
+                    return new Rectangle(workArea.Right - cornerSize, workArea.Bottom - cornerSize, cornerSize, cornerSize);
+                return new Rectangle(workArea.Right - cornerSpan - margin, workArea.Bottom - scThin, cornerSpan, scThin);
+            }
+            // RightEdge (default)
+            int ry = workArea.Top + Math.Max(0, (workArea.Height - scLong) / 2);
+            return new Rectangle(workArea.Right - scThin, ry, scThin, scLong);
+        }
+
+        public void ApplySettings(bool allowShow)
+        {
+            _theme = FluentTheme.ReadSystemTheme();
+            _scale = IsHandleCreated ? (Native.GetWindowDpi(Handle) / 96f) : 1f;
+            var scr = Screen.FromPoint(Cursor.Position).WorkingArea;
+            var rc = ComputeAnchorBounds(_settings.MouseAnchor, _settings.MouseMode, scr, _scale);
+            SetBounds(rc.X, rc.Y, rc.Width, rc.Height);
+            ApplyOpacity();
+            Invalidate();
+            SyncVisibility(allowShow);
+        }
+
+        public void SyncVisibility(bool allowShow)
+        {
+            bool shouldShow = allowShow && (_settings.MouseMode != MouseTriggerMode.Off);
+            if (!shouldShow)
+            {
+                _hoverTimer.Stop();
+                _hovering = false;
+                if (IsHandleCreated) Native.ShowWindow(Handle, Native.SW_HIDE);
+                Visible = false;
+                return;
+            }
+            _theme = FluentTheme.ReadSystemTheme();
+            _scale = IsHandleCreated ? (Native.GetWindowDpi(Handle) / 96f) : 1f;
+            var scr = Screen.FromPoint(Cursor.Position).WorkingArea;
+            var rc = ComputeAnchorBounds(_settings.MouseAnchor, _settings.MouseMode, scr, _scale);
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, rc.X, rc.Y, rc.Width, rc.Height, Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+            Visible = true;
+            ApplyOpacity();
+            Invalidate();
+        }
+
+        public bool RunSelfTest(out string detail)
+        {
+            var scr = Screen.PrimaryScreen.WorkingArea;
+            bool ok = true;
+            var parts = new List<string>();
+            foreach (MouseTriggerAnchor a in Enum.GetValues(typeof(MouseTriggerAnchor)))
+            {
+                var rTab = ComputeAnchorBounds(a, MouseTriggerMode.EdgeTab, scr, _scale);
+                var rHc = ComputeAnchorBounds(a, MouseTriggerMode.HotCorner, scr, _scale);
+                bool aOk = rTab.Width > 0 && rTab.Height > 0 && scr.Contains(rTab)
+                    && rHc.Width > 0 && rHc.Height > 0 && scr.Contains(rHc);
+                if (!aOk) ok = false;
+                parts.Add(a + "=" + aOk);
+            }
+            detail = string.Join(",", parts.ToArray());
+            return ok;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(_hovering ? _theme.Accent : (_settings.MouseMode == MouseTriggerMode.HotCorner ? _theme.Accent : _theme.CardBorderHover));
+            if (_settings.MouseMode == MouseTriggerMode.EdgeTab && Width >= S(4) && Height >= S(4))
+            {
+                Color fill = _hovering ? _theme.Accent : (_theme.IsDark ? Color.FromArgb(255, 160, 160, 175) : Color.FromArgb(255, 90, 90, 105));
+                using (var br = new SolidBrush(fill))
+                    g.FillRectangle(br, 0, 0, Width, Height);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Native.WM_MOUSEACTIVATE)
+            {
+                m.Result = new IntPtr(Native.MA_NOACTIVATE);
+                return;
+            }
+            if (m.Msg == 0x02E0 || m.Msg == 0x001A) // WM_DPICHANGED / WM_SETTINGCHANGE
+            {
+                ApplySettings(Visible);
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _hoverTimer.Stop();
+                _hoverTimer.Dispose();
+                _toolTip.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -3828,11 +4510,20 @@ namespace ClipboardPinsPanel
         public const uint SWP_SHOWWINDOW = 0x0040;
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+        public const uint MSGFLT_ALLOW = 1;
+        public const uint MONITOR_DEFAULTTONEAREST = 2;
 
         public delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern uint RegisterWindowMessage(string lpString);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, uint message, uint action, IntPtr pChangeFilterStruct);
+        [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int pquns);
+        [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
         [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
@@ -3842,7 +4533,7 @@ namespace ClipboardPinsPanel
         [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
         [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
         [DllImport("kernel32.dll", CharSet = CharSet.Auto)] public static extern IntPtr GetModuleHandle(string lpModuleName);
-        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -3877,6 +4568,46 @@ namespace ClipboardPinsPanel
             try { DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(int)); }
             catch { }
             return cloaked;
+        }
+
+        public static bool IsForegroundFullscreen(uint selfPid)
+        {
+            try
+            {
+                int quns = 0;
+                if (SHQueryUserNotificationState(out quns) == 0)
+                {
+                    // QUNS_BUSY=2, QUNS_RUNNING_D3D_FULL_SCREEN=3, QUNS_PRESENTATION_MODE=4
+                    if (quns == 3 || quns == 4) return true;
+                }
+
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || !IsWindowVisible(fg)) return false;
+
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                if (pid == 0 || pid == selfPid) return false;
+
+                var cls = new StringBuilder(64);
+                GetClassName(fg, cls, 64);
+                string cname = cls.ToString();
+                if (cname == "Progman" || cname == "WorkerW" || cname == "Shell_TrayWnd" || cname == "Shell_SecondaryTrayWnd")
+                    return false;
+
+                RECT wr;
+                if (!GetWindowRect(fg, out wr)) return false;
+                IntPtr mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                if (mon == IntPtr.Zero) return false;
+                MONITORINFO mi = new MONITORINFO();
+                mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                if (!GetMonitorInfo(mon, ref mi)) return false;
+
+                return wr.Left <= mi.rcMonitor.Left
+                    && wr.Top <= mi.rcMonitor.Top
+                    && wr.Right >= mi.rcMonitor.Right
+                    && wr.Bottom >= mi.rcMonitor.Bottom;
+            }
+            catch { return false; }
         }
 
         public static string GetWindowProcessName(IntPtr hwnd)
@@ -3923,6 +4654,7 @@ namespace ClipboardPinsPanel
         }
 
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
         [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion U; }
         [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
         [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }

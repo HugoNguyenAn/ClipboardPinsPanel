@@ -3,26 +3,46 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows.Automation;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using WinRTClipboard = Windows.ApplicationModel.DataTransfer.Clipboard;
 using WinRTHistoryItem = Windows.ApplicationModel.DataTransfer.ClipboardHistoryItem;
 using WinRTHistoryItemsResult = Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult;
 using WinRTHistoryStatus = Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResultStatus;
 using WinRTSetStatus = Windows.ApplicationModel.DataTransfer.SetHistoryItemAsContentStatus;
 using WinRTStandardDataFormats = Windows.ApplicationModel.DataTransfer.StandardDataFormats;
+using WinRTStorageItem = Windows.Storage.IStorageItem;
+using WinRTRandomAccessStreamRef = Windows.Storage.Streams.RandomAccessStreamReference;
+using WinRTRandomAccessStreamContent = Windows.Storage.Streams.IRandomAccessStreamWithContentType;
 using DrawingPoint = System.Drawing.Point;
 using DrawingSize = System.Drawing.Size;
 
+[assembly: AssemblyTitle("Clipboard Pins Panel")]
+[assembly: AssemblyDescription("Windows 11 Win+V style Clipboard Pins & History panel (Win+V -> P / Win+Alt+V)")]
+[assembly: AssemblyProduct("Clipboard Pins Panel")]
+[assembly: AssemblyVersion("4.0.1.0")]
+[assembly: AssemblyFileVersion("4.0.1.0")]
+
 namespace ClipboardPinsPanel
 {
+    static class AppInfo
+    {
+        public const string Version = "4.0.1";
+        public const string DisplayName = "Clipboard Pins Panel";
+        public const string MutexName = "Local\\ClipboardPinsPanel_SingleInstance_v4";
+        public const string AutoStartTaskName = "ClipboardPinsPanel_AutoStart";
+        public const string RunTaskName = "ClipboardPinsPanel_Run";
+    }
+
     static class Program
     {
         private static Mutex _mutex;
@@ -32,14 +52,15 @@ namespace ClipboardPinsPanel
         static int Main(string[] args)
         {
             bool selfTest = args != null && args.Any(a => string.Equals(a, "--self-test", StringComparison.OrdinalIgnoreCase));
+            bool dumpPreview = args != null && args.Any(a => string.Equals(a, "--dump-preview", StringComparison.OrdinalIgnoreCase));
 
-            if (!selfTest)
+            if (!selfTest && !dumpPreview)
             {
                 bool createdNew;
-                _mutex = new Mutex(true, "Local\\ClipboardPinsPanel_SingleInstance_v3", out createdNew);
+                _mutex = new Mutex(true, AppInfo.MutexName, out createdNew);
                 if (!createdNew)
                 {
-                    Logger.Log("Another instance is already running. Exiting.");
+                    Logger.Log("Another v" + AppInfo.Version + " instance already running. Exiting.");
                     return 0;
                 }
             }
@@ -56,17 +77,17 @@ namespace ClipboardPinsPanel
             Application.ThreadException += (s, e) => Logger.Log("UI Exception: " + e.Exception);
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Logger.Log("Domain Exception: " + e.ExceptionObject);
 
-            if (selfTest)
+            if (selfTest || dumpPreview)
             {
-                return SelfTestRunner.Run();
+                return SelfTestRunner.Run(dumpPreview);
             }
 
-            Logger.Log("Starting ClipboardPinsPanel v3 PID=" + Process.GetCurrentProcess().Id);
-            using (var app = new PinPanelApp())
+            Logger.Log("Starting " + AppInfo.DisplayName + " v" + AppInfo.Version + " PID=" + Process.GetCurrentProcess().Id);
+            using (var app = new PinPanelApp(false))
             {
                 Application.Run(app);
             }
-            Logger.Log("ClipboardPinsPanel v3 exited cleanly.");
+            Logger.Log(AppInfo.DisplayName + " v" + AppInfo.Version + " exited cleanly.");
             return 0;
         }
     }
@@ -82,16 +103,211 @@ namespace ClipboardPinsPanel
             {
                 lock (LockObj)
                 {
-                    File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + Environment.NewLine, Encoding.UTF8);
+                    FileInfo fi = new FileInfo(LogPath);
+                    if (fi.Exists && fi.Length > 512 * 1024)
+                    {
+                        string[] tail = File.ReadAllLines(LogPath, Encoding.UTF8);
+                        int start = Math.Max(0, tail.Length - 200);
+                        File.WriteAllLines(LogPath, tail.Skip(start).ToArray(), Encoding.UTF8);
+                    }
+                    File.AppendAllText(LogPath,
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + Environment.NewLine,
+                        Encoding.UTF8);
                 }
             }
             catch { }
         }
     }
 
+    enum TriggerMode
+    {
+        WinVThenP = 0,
+        ParallelWithWinV = 1
+    }
+
+    enum PanelTab
+    {
+        Pinned = 0,
+        Recent = 1
+    }
+
+    sealed class AppSettings
+    {
+        public TriggerMode Mode = TriggerMode.WinVThenP;
+        public bool KeepOpen = false;
+        public bool HasCustomPos = false;
+        public int CustomX = 0;
+        public int CustomY = 0;
+
+        private static string SettingsPath
+        {
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ClipboardPinsPanel");
+                return Path.Combine(dir, "settings.ini");
+            }
+        }
+
+        public static AppSettings Load()
+        {
+            var s = new AppSettings();
+            try
+            {
+                if (!File.Exists(SettingsPath)) return s;
+                foreach (var raw in File.ReadAllLines(SettingsPath, Encoding.UTF8))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                    string v = line.Substring(eq + 1).Trim();
+                    int iv;
+                    bool bv;
+                    if (k == "mode" && int.TryParse(v, out iv) && (iv == 0 || iv == 1)) s.Mode = (TriggerMode)iv;
+                    else if (k == "keep_open" && bool.TryParse(v, out bv)) s.KeepOpen = bv;
+                    else if (k == "has_pos" && bool.TryParse(v, out bv)) s.HasCustomPos = bv;
+                    else if (k == "pos_x" && int.TryParse(v, out iv)) s.CustomX = iv;
+                    else if (k == "pos_y" && int.TryParse(v, out iv)) s.CustomY = iv;
+                }
+            }
+            catch (Exception ex) { Logger.Log("Settings Load error: " + ex.Message); }
+            return s;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(SettingsPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                var sb = new StringBuilder();
+                sb.AppendLine("mode=" + (int)Mode);
+                sb.AppendLine("keep_open=" + KeepOpen);
+                sb.AppendLine("has_pos=" + HasCustomPos);
+                sb.AppendLine("pos_x=" + CustomX);
+                sb.AppendLine("pos_y=" + CustomY);
+                File.WriteAllText(SettingsPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch (Exception ex) { Logger.Log("Settings Save error: " + ex.Message); }
+        }
+    }
+
+    sealed class FluentTheme
+    {
+        public bool IsDark;
+        public Color Surface;
+        public Color HeaderBg;
+        public Color Card;
+        public Color CardHover;
+        public Color CardPressed;
+        public Color CardBorder;
+        public Color CardBorderHover;
+        public Color OuterBorder;
+        public Color Accent;
+        public Color AccentSoft;
+        public Color TextPrimary;
+        public Color TextMuted;
+        public Color Divider;
+        public Color SearchBg;
+        public Color SearchBorder;
+        public Color ChipBg;
+        public Color ScrollThumb;
+        public Color ScrollThumbHover;
+        public Color Success;
+        public Color DangerHover;
+
+        public static FluentTheme ReadSystemTheme()
+        {
+            bool dark = true;
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("AppsUseLightTheme");
+                        if (val is int) dark = ((int)val == 0);
+                    }
+                }
+            }
+            catch { }
+            return dark ? Dark() : Light();
+        }
+
+        public static FluentTheme Dark()
+        {
+            var t = new FluentTheme();
+            t.IsDark = true;
+            t.Surface = Color.FromArgb(255, 32, 32, 32);
+            t.HeaderBg = Color.FromArgb(255, 28, 28, 28);
+            t.Card = Color.FromArgb(255, 43, 43, 43);
+            t.CardHover = Color.FromArgb(255, 53, 53, 53);
+            t.CardPressed = Color.FromArgb(255, 62, 62, 62);
+            t.CardBorder = Color.FromArgb(255, 58, 58, 58);
+            t.CardBorderHover = Color.FromArgb(255, 84, 84, 84);
+            t.OuterBorder = Color.FromArgb(255, 66, 66, 66);
+            t.Accent = Color.FromArgb(255, 96, 205, 255);
+            t.AccentSoft = Color.FromArgb(255, 34, 58, 72);
+            t.TextPrimary = Color.FromArgb(255, 244, 244, 244);
+            t.TextMuted = Color.FromArgb(255, 162, 162, 162);
+            t.Divider = Color.FromArgb(255, 49, 49, 49);
+            t.SearchBg = Color.FromArgb(255, 45, 45, 45);
+            t.SearchBorder = Color.FromArgb(255, 70, 70, 70);
+            t.ChipBg = Color.FromArgb(255, 54, 54, 54);
+            t.ScrollThumb = Color.FromArgb(200, 118, 118, 118);
+            t.ScrollThumbHover = Color.FromArgb(240, 152, 152, 152);
+            t.Success = Color.FromArgb(255, 108, 203, 95);
+            t.DangerHover = Color.FromArgb(255, 196, 43, 28);
+            return t;
+        }
+
+        public static FluentTheme Light()
+        {
+            var t = new FluentTheme();
+            t.IsDark = false;
+            t.Surface = Color.FromArgb(255, 243, 243, 243);
+            t.HeaderBg = Color.FromArgb(255, 237, 237, 237);
+            t.Card = Color.FromArgb(255, 255, 255, 255);
+            t.CardHover = Color.FromArgb(255, 247, 247, 247);
+            t.CardPressed = Color.FromArgb(255, 235, 235, 235);
+            t.CardBorder = Color.FromArgb(255, 224, 224, 224);
+            t.CardBorderHover = Color.FromArgb(255, 194, 194, 194);
+            t.OuterBorder = Color.FromArgb(255, 204, 204, 204);
+            t.Accent = Color.FromArgb(255, 0, 103, 192);
+            t.AccentSoft = Color.FromArgb(255, 226, 240, 252);
+            t.TextPrimary = Color.FromArgb(255, 26, 26, 26);
+            t.TextMuted = Color.FromArgb(255, 97, 97, 97);
+            t.Divider = Color.FromArgb(255, 222, 222, 222);
+            t.SearchBg = Color.FromArgb(255, 255, 255, 255);
+            t.SearchBorder = Color.FromArgb(255, 206, 206, 206);
+            t.ChipBg = Color.FromArgb(255, 232, 232, 232);
+            t.ScrollThumb = Color.FromArgb(170, 130, 130, 130);
+            t.ScrollThumbHover = Color.FromArgb(220, 96, 96, 96);
+            t.Success = Color.FromArgb(255, 15, 123, 15);
+            t.DangerHover = Color.FromArgb(255, 196, 43, 28);
+            return t;
+        }
+    }
+
+    sealed class ClipEntry
+    {
+        public string Id;
+        public bool IsPinned;
+        public DateTimeOffset Timestamp;
+        public string Preview;
+        public string FullText;
+        public string SearchText;
+        public string KindTag;
+        public Bitmap Thumbnail;
+        public WinRTHistoryItem RawItem;
+    }
+
     static class SelfTestRunner
     {
-        public static int Run()
+        public static int Run(bool dumpPreview)
         {
             var sb = new StringBuilder();
             bool allOk = true;
@@ -100,65 +316,129 @@ namespace ClipboardPinsPanel
                 using (var app = new PinPanelApp(true))
                 {
                     var sw = Stopwatch.StartNew();
-                    while (!app.InitialLoadComplete && sw.ElapsedMilliseconds < 5000)
+                    while (!app.InitialLoadComplete && sw.ElapsedMilliseconds < 8000)
                     {
                         Application.DoEvents();
                         Thread.Sleep(20);
                     }
 
-                    uint dpi = Native.GetWindowDpi(app.Chip.Handle);
+                    uint dpi = Native.GetWindowDpi(app.Panel.Handle);
                     float scale = dpi / 96f;
-                    int pinCount = app.CachedPinCount;
-                    int expectedPinFiles = app.CountPinnedFoldersOnDisk();
+                    int pinnedCount = app.PinnedCount;
+                    int recentCount = app.RecentCount;
+                    int diskPinned = app.CountPinnedFoldersOnDisk();
+                    int imgCount = app.CountBitmapItems();
 
-                    // Measure chip show latency
-                    var chipSw = Stopwatch.StartNew();
-                    app.ShowChipForTest();
-                    chipSw.Stop();
-                    bool chipVis = Native.IsWindowVisible(app.Chip.Handle);
-
-                    // Expand drawer & verify scrolling works programmatically
-                    var drawerSw = Stopwatch.StartNew();
-                    app.ToggleDrawerForTest();
-                    drawerSw.Stop();
+                    // Test 1: Show latency & visibility
+                    var showSw = Stopwatch.StartNew();
+                    app.ShowStandaloneForTest();
+                    showSw.Stop();
                     Application.DoEvents();
-                    bool drawerVis = Native.IsWindowVisible(app.Drawer.Handle);
+                    bool panelVis = Native.IsWindowVisible(app.Panel.Handle);
 
-                    int beforeScroll = app.Drawer.ScrollOffset;
-                    int maxScroll = app.Drawer.MaxScroll;
-                    app.Drawer.ScrollByDelta(-120 * 2); // scroll down 2 wheel notches
-                    int afterScrollDown = app.Drawer.ScrollOffset;
-                    app.Drawer.ScrollByDelta(120 * 10); // clamp back to top
-                    int afterScrollUp = app.Drawer.ScrollOffset;
+                    // Capture pinned preview image
+                    string pinnedPng = Path.Combine(Path.GetTempPath(), "clipboard-pins-preview-pinned.png");
+                    bool pngPinnedOk = SaveFormPreview(app.Panel, pinnedPng);
+
+                    // Test 2: Scroll test on pinned tab
+                    int beforeScroll = app.Panel.ScrollOffset;
+                    int maxScroll = app.Panel.MaxScroll;
+                    app.Panel.ScrollByDelta(-120 * 3);
+                    int afterScrollDown = app.Panel.ScrollOffset;
+                    app.Panel.ScrollByDelta(120 * 20);
+                    int afterScrollUp = app.Panel.ScrollOffset;
+                    bool scrollOk = (maxScroll <= 0) || (beforeScroll == 0 && afterScrollDown > 0 && afterScrollUp == 0);
+
+                    // Test 3: Tab switching (Pinned -> Recent -> Pinned)
+                    app.Panel.SetTab(PanelTab.Recent);
+                    Application.DoEvents();
+                    int shownRecent = app.Panel.VisibleItemCount;
+                    // Allow thumbnails to render if present
+                    var imgSw = Stopwatch.StartNew();
+                    while (imgSw.ElapsedMilliseconds < 400) { Application.DoEvents(); Thread.Sleep(20); }
+                    string recentPng = Path.Combine(Path.GetTempPath(), "clipboard-pins-preview-recent.png");
+                    bool pngRecentOk = SaveFormPreview(app.Panel, recentPng);
+
+                    app.Panel.SetTab(PanelTab.Pinned);
+                    Application.DoEvents();
+                    int shownPinned = app.Panel.VisibleItemCount;
+                    bool tabOk = (shownRecent == recentCount) && (shownPinned == pinnedCount);
+
+                    // Test 4: Search filter
+                    string sampleToken = app.FindSampleSearchToken();
+                    int filteredCount = shownPinned;
+                    int restoredCount = shownPinned;
+                    bool searchOk = true;
+                    if (!string.IsNullOrEmpty(sampleToken))
+                    {
+                        app.Panel.SetSearchQueryForTest(sampleToken);
+                        Application.DoEvents();
+                        filteredCount = app.Panel.VisibleItemCount;
+                        app.Panel.SetSearchQueryForTest("");
+                        Application.DoEvents();
+                        restoredCount = app.Panel.VisibleItemCount;
+                        searchOk = filteredCount >= 1 && restoredCount == shownPinned;
+                    }
+
+                    // Test 5: Keyboard navigation (down, down, up)
+                    app.Panel.MoveSelection(1);
+                    app.Panel.MoveSelection(1);
+                    int selAfterDown = app.Panel.SelectedIndex;
+                    app.Panel.MoveSelection(-1);
+                    int selAfterUp = app.Panel.SelectedIndex;
+                    bool navOk = (shownPinned <= 1) || (selAfterDown == 1 && selAfterUp == 0);
+
+                    // Test 6: Win+V -> P state machine safety tests
+                    app.HideAllForTest();
+                    Application.DoEvents();
+                    bool pBeforeArm = app.ShouldSwallowPForTest(false, false, false, false);
+                    app.ArmWinVForTest();
+                    bool pWithCtrl = app.ShouldSwallowPForTest(true, false, false, false);
+                    bool pWithAlt = app.ShouldSwallowPForTest(false, true, false, false);
+                    bool pWithShift = app.ShouldSwallowPForTest(false, false, true, false);
+                    bool pWithWin = app.ShouldSwallowPForTest(false, false, false, true);
+                    bool pPlainArmed = app.ShouldSwallowPForTest(false, false, false, false);
+                    app.DisarmWinVForTest("self-test");
+                    bool pAfterDisarm = app.ShouldSwallowPForTest(false, false, false, false);
+                    bool pGateOk = !pBeforeArm && !pWithCtrl && !pWithAlt && !pWithShift && !pWithWin && pPlainArmed && !pAfterDisarm;
+
+                    // Test 7: Dimensions & hook & hide
+                    Native.RECT rc;
+                    Native.GetWindowRect(app.Panel.Handle, out rc);
+                    int pw = rc.Right - rc.Left;
+                    int ph = rc.Bottom - rc.Top;
+                    bool sizeOk = pw >= (int)(320 * scale) && pw <= (int)(420 * scale) && ph >= (int)(300 * scale);
+                    bool dpiOk = dpi >= 96;
+                    bool pinsOk = pinnedCount == diskPinned;
+                    bool hookOk = app.KeyboardHookHandle != IntPtr.Zero;
+                    bool winEventOk = app.WinEventHookHandle != IntPtr.Zero;
 
                     app.HideAllForTest();
                     Application.DoEvents();
-                    bool hiddenFinal = !Native.IsWindowVisible(app.Chip.Handle) && !Native.IsWindowVisible(app.Drawer.Handle);
+                    bool hiddenFinal = !Native.IsWindowVisible(app.Panel.Handle);
 
-                    Native.RECT chipRc, drawerRc;
-                    Native.GetWindowRect(app.Chip.Handle, out chipRc);
-                    Native.GetWindowRect(app.Drawer.Handle, out drawerRc);
-
-                    bool dpiOk = dpi >= 96;
-                    bool pinsOk = pinCount == expectedPinFiles;
-                    bool scrollOk = (maxScroll <= 0) || (beforeScroll == 0 && afterScrollDown > 0 && afterScrollUp == 0);
-                    bool chipSizeOk = (chipRc.Right - chipRc.Left) >= (int)(64 * scale) && (chipRc.Right - chipRc.Left) <= (int)(160 * scale);
-                    bool drawerSizeOk = (drawerRc.Right - drawerRc.Left) >= (int)(280 * scale);
-                    bool visCycleOk = chipVis && drawerVis && hiddenFinal;
-                    bool hookOk = app.KeyboardHookHandle != IntPtr.Zero;
-
-                    allOk = dpiOk && pinsOk && scrollOk && chipSizeOk && drawerSizeOk && visCycleOk && hookOk;
+                    allOk = dpiOk && pinsOk && scrollOk && tabOk && searchOk && navOk && pGateOk
+                            && sizeOk && hookOk && panelVis && hiddenFinal && pngPinnedOk && pngRecentOk;
 
                     sb.AppendLine("SELF_TEST_RESULT=" + (allOk ? "PASS" : "FAIL"));
+                    sb.AppendLine("version=" + AppInfo.Version);
                     sb.AppendLine("dpi=" + dpi + " scale=" + scale.ToString("0.00") + " ok=" + dpiOk);
-                    sb.AppendLine("chip_size=" + (chipRc.Right - chipRc.Left) + "x" + (chipRc.Bottom - chipRc.Top) + " ok=" + chipSizeOk);
-                    sb.AppendLine("drawer_size=" + (drawerRc.Right - drawerRc.Left) + "x" + (drawerRc.Bottom - drawerRc.Top) + " ok=" + drawerSizeOk);
-                    sb.AppendLine("pins_loaded=" + pinCount + "/" + expectedPinFiles + " ok=" + pinsOk);
-                    sb.AppendLine("chip_show_ms=" + chipSw.Elapsed.TotalMilliseconds.ToString("0.000"));
-                    sb.AppendLine("drawer_show_ms=" + drawerSw.Elapsed.TotalMilliseconds.ToString("0.000"));
+                    sb.AppendLine("theme=" + (app.Panel.Theme.IsDark ? "Dark" : "Light"));
+                    sb.AppendLine("panel_size=" + pw + "x" + ph + " ok=" + sizeOk);
+                    sb.AppendLine("pins_loaded=" + pinnedCount + "/" + diskPinned + " ok=" + pinsOk);
+                    sb.AppendLine("recent_loaded=" + recentCount + " bitmap_items=" + imgCount + " thumbs_loaded=" + app.CountLoadedThumbnails());
+                    sb.AppendLine("show_ms=" + showSw.Elapsed.TotalMilliseconds.ToString("0.000"));
                     sb.AppendLine("scroll_test=before=" + beforeScroll + ",down=" + afterScrollDown + ",up=" + afterScrollUp + ",max=" + maxScroll + " ok=" + scrollOk);
+                    sb.AppendLine("tab_test=recent=" + shownRecent + ",pinned=" + shownPinned + " ok=" + tabOk);
+                    sb.AppendLine("search_test=token='" + sampleToken + "',filtered=" + filteredCount + ",restored=" + restoredCount + " ok=" + searchOk);
+                    sb.AppendLine("nav_test=down=" + selAfterDown + ",up=" + selAfterUp + " ok=" + navOk);
+                    sb.AppendLine("p_gate_test=before=" + pBeforeArm + ",ctrl=" + pWithCtrl + ",alt=" + pWithAlt + ",shift=" + pWithShift + ",win=" + pWithWin + ",armed=" + pPlainArmed + ",after=" + pAfterDisarm + " ok=" + pGateOk);
                     sb.AppendLine("kb_hook=" + app.KeyboardHookHandle + " ok=" + hookOk);
-                    sb.AppendLine("vis_cycle=chip=" + chipVis + ",drawer=" + drawerVis + ",hidden=" + hiddenFinal + " ok=" + visCycleOk);
+                    sb.AppendLine("winevent_hook=" + app.WinEventHookHandle + " ok=" + winEventOk);
+                    sb.AppendLine("vis_cycle=shown=" + panelVis + ",hidden=" + hiddenFinal + " ok=" + (panelVis && hiddenFinal));
+                    sb.AppendLine("preview_pinned=" + pinnedPng + " ok=" + pngPinnedOk);
+                    sb.AppendLine("preview_recent=" + recentPng + " ok=" + pngRecentOk);
+                    sb.AppendLine("mode=" + app.Settings.Mode + " keep_open=" + app.Settings.KeepOpen);
                 }
             }
             catch (Exception ex)
@@ -173,148 +453,308 @@ namespace ClipboardPinsPanel
             Logger.Log("SelfTest:\n" + sb.ToString().TrimEnd());
             return allOk ? 0 : 1;
         }
-    }
 
-    sealed class PinEntry
-    {
-        public string Id;
-        public DateTimeOffset Timestamp;
-        public string Preview;
-        public string FullText;
-        public string KindTag;
-        public WinRTHistoryItem RawItem;
-    }
-
-    enum DockPreference
-    {
-        Auto = 0,
-        Right = 1,
-        Left = 2
+        private static bool SaveFormPreview(ClipboardPanelForm form, string path)
+        {
+            try
+            {
+                using (var bmp = new Bitmap(form.Width, form.Height, PixelFormat.Format32bppArgb))
+                {
+                    form.DrawToBitmap(bmp, new Rectangle(0, 0, form.Width, form.Height));
+                    bmp.Save(path, ImageFormat.Png);
+                }
+                return File.Exists(path) && new FileInfo(path).Length > 1000;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("SaveFormPreview failed: " + ex.Message);
+                return false;
+            }
+        }
     }
 
     sealed class PinPanelApp : ApplicationContext
     {
+        private static readonly IntPtr INJECTED_TAG = new IntPtr(0x50494E56);
+
         private readonly bool _testMode;
-        private readonly PinChipForm _chip;
-        private readonly PinDrawerForm _drawer;
+        private readonly AppSettings _settings;
+        private readonly ClipboardPanelForm _panel;
         private readonly NotifyIcon _tray;
-        private readonly ToolStripMenuItem _miCount;
-        private readonly ToolStripMenuItem _miDockAuto;
-        private readonly ToolStripMenuItem _miDockRight;
-        private readonly ToolStripMenuItem _miDockLeft;
+        private readonly ToolStripMenuItem _miSummary;
+        private readonly ToolStripMenuItem _miModeP;
+        private readonly ToolStripMenuItem _miModeParallel;
+        private readonly ToolStripMenuItem _miKeepOpen;
+        private readonly ToolStripMenuItem _miAutoStart;
 
         private readonly string _pinnedRoot;
         private FileSystemWatcher _pinWatcher;
         private readonly System.Windows.Forms.Timer _reloadDebounce;
-        private readonly System.Windows.Forms.Timer _snapTimer;
-        private int _snapTicksLeft;
-        private bool _snapInFlight;
+        private readonly System.Windows.Forms.Timer _winVMonitorTimer;
+        private readonly System.Windows.Forms.Timer _topMostTimer;
+        private int _topMostTicksLeft;
+
         private bool _isLoading;
         private bool _reloadPending;
-        private List<PinEntry> _cachedPins = new List<PinEntry>();
-        private DockPreference _dockPref = DockPreference.Auto;
+        private List<ClipEntry> _pinnedItems = new List<ClipEntry>();
+        private List<ClipEntry> _recentItems = new List<ClipEntry>();
+        private readonly object _thumbLock = new object();
+        private readonly Dictionary<string, Bitmap> _thumbCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
 
         private IntPtr _kbHook = IntPtr.Zero;
         private IntPtr _mouseHook = IntPtr.Zero;
+        private IntPtr _winEventHook = IntPtr.Zero;
         private Native.LowLevelProc _kbProc;
         private Native.LowLevelProc _mouseProc;
-        private bool _lWinDown;
-        private bool _rWinDown;
+        private Native.WinEventDelegate _winEventProc;
+
         private IntPtr _lastTargetHwnd = IntPtr.Zero;
-        private Rect? _lastNativePopupRect;
-        private long _lastWinVTick;
+        private IntPtr _winVTargetHwnd = IntPtr.Zero;
+        private IntPtr _tihCoreHwnd = IntPtr.Zero;
+        private bool _winVOpen;
+        private bool _winVSawUncloaked;
+        private long _winVArmedTs;
+        private long _winVLastActivityTs;
+        private uint _lastWinVTick;
+        private uint _lastStandaloneTick;
 
         public bool InitialLoadComplete { get; private set; }
-        public int CachedPinCount { get { return _cachedPins.Count; } }
-        public PinChipForm Chip { get { return _chip; } }
-        public PinDrawerForm Drawer { get { return _drawer; } }
+        public int PinnedCount { get { return _pinnedItems.Count; } }
+        public int RecentCount { get { return _recentItems.Count; } }
+        public ClipboardPanelForm Panel { get { return _panel; } }
+        public AppSettings Settings { get { return _settings; } }
         public IntPtr KeyboardHookHandle { get { return _kbHook; } }
+        public IntPtr WinEventHookHandle { get { return _winEventHook; } }
 
-        public PinPanelApp(bool testMode = false)
+        public PinPanelApp(bool testMode)
         {
             _testMode = testMode;
+            _settings = AppSettings.Load();
             _pinnedRoot = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Microsoft", "Windows", "Clipboard", "Pinned");
 
-            _chip = new PinChipForm(OnChipClicked);
-            _drawer = new PinDrawerForm(OnPinClicked, () => HideAll("drawer close"));
+            _panel = new ClipboardPanelForm(_settings, OnItemAction, OnToggleMode, OnToggleKeepOpen, OnRefreshClick, OnResetPosition, () => HideAll("close button"));
+            var _ = _panel.Handle; // pre-create HWND for 0ms show
+            _panel.ApplyThemeAndDpi();
+            Native.ShowWindow(_panel.Handle, Native.SW_HIDE);
 
-            // Pre-create handles in RAM so first Win+V is instant (0ms)
-            var _c = _chip.Handle;
-            var _d = _drawer.Handle;
-            _chip.ApplyDpiLayout();
-            _drawer.ApplyDpiLayout();
-            Native.ShowWindow(_chip.Handle, Native.SW_HIDE);
-            Native.ShowWindow(_drawer.Handle, Native.SW_HIDE);
+            _panel.OpenFromWinVPSignal += OnOpenFromWinVP;
+            _panel.OpenParallelSignal += OnOpenParallelFromWinV;
+            _panel.ToggleStandaloneSignal += OnToggleStandalone;
+            _panel.HideSignal += OnHideSignal;
+            _panel.WheelScrollSignal += (delta) => _panel.ScrollByDelta(delta);
+            _panel.NavKeySignal += OnPanelNavKey;
+            _panel.ForegroundChangedSignal += OnForegroundChanged;
+            _panel.PositionChanged += OnPanelPositionSaved;
+            _panel.RequestPreviewSignal += OnShowFullPreview;
+            _panel.KeyWinVDisarmSignal += (reason) => DisarmWinV(reason);
 
-            _chip.WinVSignal += OnWinVSignal;
-            _chip.HideSignal += () => HideAll("hide signal");
-            _drawer.WheelScrollSignal += (delta) => _drawer.ScrollByDelta(delta);
-
-            _miCount = new ToolStripMenuItem("Đã ghim: đang tải...") { Enabled = false };
-            _miDockAuto = new ToolStripMenuItem("Vị trí: Tự động", null, (s, e) => SetDock(DockPreference.Auto)) { Checked = true };
-            _miDockRight = new ToolStripMenuItem("Vị trí: Bên phải Win+V", null, (s, e) => SetDock(DockPreference.Right));
-            _miDockLeft = new ToolStripMenuItem("Vị trí: Bên trái Win+V", null, (s, e) => SetDock(DockPreference.Left));
+            _miSummary = new ToolStripMenuItem("Đang tải Clipboard...") { Enabled = false };
+            _miModeP = new ToolStripMenuItem("Chế độ: Win+V → nhấn P để mở Pin (Khuyên dùng)", null, (s, e) => SetTriggerMode(TriggerMode.WinVThenP));
+            _miModeParallel = new ToolStripMenuItem("Chế độ: Mở song song cùng Win+V", null, (s, e) => SetTriggerMode(TriggerMode.ParallelWithWinV));
+            _miKeepOpen = new ToolStripMenuItem("Giữ bảng mở sau khi dán", null, (s, e) => OnToggleKeepOpen());
+            _miAutoStart = new ToolStripMenuItem("Tự chạy cùng Windows", null, (s, e) => OnToggleAutoStart());
 
             var menu = new ContextMenuStrip();
-            menu.Items.Add(_miCount);
+            menu.Opening += (s, e) => RefreshMenuChecks();
+            menu.Items.Add(_miSummary);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("Mở danh sách Pin ngay", null, (s, e) => { ShowChipNear(Cursor.Position, false); OpenDrawerBesideChip(); }));
-            menu.Items.Add(new ToolStripMenuItem("Tải lại Pin", null, (s, e) => ScheduleReload(10)));
+            menu.Items.Add(new ToolStripMenuItem("Mở bảng Pin ngay (Win+Alt+V)", null, (s, e) => OnToggleStandalone()));
+            menu.Items.Add(new ToolStripMenuItem("Tải lại ngay", null, (s, e) => ScheduleReload(10)));
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(_miDockAuto);
-            menu.Items.Add(_miDockRight);
-            menu.Items.Add(_miDockLeft);
+            menu.Items.Add(_miModeP);
+            menu.Items.Add(_miModeParallel);
+            menu.Items.Add(_miKeepOpen);
+            menu.Items.Add(new ToolStripMenuItem("Đưa về góc trên phải", null, (s, e) => OnResetPosition()));
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("Thoát", null, (s, e) => ExitApp()));
+            menu.Items.Add(_miAutoStart);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("Thoát " + AppInfo.DisplayName + " v" + AppInfo.Version, null, (s, e) => ExitApp()));
 
             _tray = new NotifyIcon
             {
                 Icon = CreateTrayIcon(),
-                Text = "Clipboard Pins Pill (0ms Win+V)",
+                Text = AppInfo.DisplayName + " v" + AppInfo.Version,
                 ContextMenuStrip = menu,
                 Visible = !_testMode
             };
-            _tray.DoubleClick += (s, e) => { ShowChipNear(Cursor.Position, false); OpenDrawerBesideChip(); };
+            _tray.MouseUp += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left) OnToggleStandalone();
+            };
 
             _reloadDebounce = new System.Windows.Forms.Timer { Interval = 250 };
-            _reloadDebounce.Tick += (s, e) => { _reloadDebounce.Stop(); BeginLoadPins(); };
+            _reloadDebounce.Tick += (s, e) => { _reloadDebounce.Stop(); BeginLoadItems(false); };
 
-            _snapTimer = new System.Windows.Forms.Timer { Interval = 40 };
-            _snapTimer.Tick += OnSnapTimerTick;
+            _winVMonitorTimer = new System.Windows.Forms.Timer { Interval = 100 };
+            _winVMonitorTimer.Tick += OnWinVMonitorTick;
 
+            _topMostTimer = new System.Windows.Forms.Timer { Interval = 80 };
+            _topMostTimer.Tick += OnTopMostTimerTick;
+
+            RefreshMenuChecks();
             SetupHooks();
             SetupWatchers();
-            BeginLoadPins();
+            BeginLoadItems(false);
         }
 
-        public void ShowChipForTest() { ShowChipNear(Cursor.Position, false); }
-        public void ToggleDrawerForTest() { OnChipClicked(); }
+        // --- Test helpers ---
+        public void ShowStandaloneForTest()
+        {
+            _panel.RefreshThemeIfChanged();
+            ShowPanelInternal("self-test", false);
+        }
         public void HideAllForTest() { HideAll("self-test"); }
         public int CountPinnedFoldersOnDisk() { return ReadPinnedGuidSet().Count; }
-
-        private void SetDock(DockPreference pref)
+        public int CountBitmapItems()
         {
-            _dockPref = pref;
-            _miDockAuto.Checked = pref == DockPreference.Auto;
-            _miDockRight.Checked = pref == DockPreference.Right;
-            _miDockLeft.Checked = pref == DockPreference.Left;
+            return _pinnedItems.Count(p => p.KindTag == "IMG") + _recentItems.Count(r => r.KindTag == "IMG");
+        }
+        public int CountLoadedThumbnails()
+        {
+            lock (_thumbLock) { return _thumbCache.Count(kv => kv.Value != null); }
+        }
+        public string FindSampleSearchToken()
+        {
+            foreach (var p in _pinnedItems)
+            {
+                if (string.IsNullOrEmpty(p.FullText)) continue;
+                var parts = p.FullText.Split(new[] { ' ', '\r', '\n', '\t', '.', ',', ':', ';', '/', '-' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (var w in parts)
+                {
+                    if (w.Length >= 3) return w.Substring(0, Math.Min(5, w.Length));
+                }
+            }
+            return "";
+        }
+        public void ArmWinVForTest() { ArmWinV(IntPtr.Zero); }
+        public void DisarmWinVForTest(string reason) { DisarmWinV(reason); }
+        public bool ShouldSwallowPForTest(bool ctrl, bool alt, bool shift, bool win)
+        {
+            return _winVOpen && !ctrl && !alt && !shift && !win;
         }
 
+        private void RefreshMenuChecks()
+        {
+            _miModeP.Checked = (_settings.Mode == TriggerMode.WinVThenP);
+            _miModeParallel.Checked = (_settings.Mode == TriggerMode.ParallelWithWinV);
+            _miKeepOpen.Checked = _settings.KeepOpen;
+            _miAutoStart.Checked = IsAutoStartEnabled();
+        }
+
+        private void SetTriggerMode(TriggerMode mode)
+        {
+            _settings.Mode = mode;
+            _settings.Save();
+            RefreshMenuChecks();
+            _panel.UpdateSettingsVisuals();
+            _panel.ShowToast(mode == TriggerMode.WinVThenP ? "Chế độ: Win+V → nhấn P" : "Chế độ: Song song Win+V", false);
+            Logger.Log("TriggerMode changed -> " + mode);
+        }
+
+        private void OnToggleMode()
+        {
+            SetTriggerMode(_settings.Mode == TriggerMode.WinVThenP ? TriggerMode.ParallelWithWinV : TriggerMode.WinVThenP);
+        }
+
+        private void OnToggleKeepOpen()
+        {
+            _settings.KeepOpen = !_settings.KeepOpen;
+            _settings.Save();
+            RefreshMenuChecks();
+            _panel.UpdateSettingsVisuals();
+            _panel.ShowToast(_settings.KeepOpen ? "Đã bật: Giữ bảng mở" : "Đã tắt: Tự ẩn sau khi dán", false);
+        }
+
+        private void OnRefreshClick()
+        {
+            BeginLoadItems(true);
+        }
+
+        private void OnResetPosition()
+        {
+            _settings.HasCustomPos = false;
+            _settings.Save();
+            if (_panel.Visible)
+            {
+                var pt = ComputeDefaultTopRight();
+                _panel.ShowNoActivateAt(pt.X, pt.Y);
+            }
+            _panel.ShowToast("Đã đưa về góc trên phải", false);
+        }
+
+        private void OnPanelPositionSaved(int x, int y)
+        {
+            _settings.HasCustomPos = true;
+            _settings.CustomX = x;
+            _settings.CustomY = y;
+            _settings.Save();
+        }
+
+        private void OnToggleAutoStart()
+        {
+            try
+            {
+                if (IsAutoStartEnabled())
+                {
+                    RunSchtasks("/Delete /TN \"" + AppInfo.AutoStartTaskName + "\" /F");
+                    Logger.Log("AutoStart disabled");
+                }
+                else
+                {
+                    string exe = Application.ExecutablePath;
+                    string args = "/Create /TN \"" + AppInfo.AutoStartTaskName + "\" /TR \"\\\"" + exe + "\\\"\" /SC ONLOGON /RL HIGHEST /F";
+                    int code = RunSchtasks(args);
+                    Logger.Log("AutoStart enabled rc=" + code);
+                }
+            }
+            catch (Exception ex) { Logger.Log("AutoStart toggle error: " + ex.Message); }
+            RefreshMenuChecks();
+        }
+
+        private static bool IsAutoStartEnabled()
+        {
+            try { return RunSchtasks("/Query /TN \"" + AppInfo.AutoStartTaskName + "\"") == 0; }
+            catch { return false; }
+        }
+
+        private static int RunSchtasks(string args)
+        {
+            var psi = new ProcessStartInfo("schtasks.exe", args)
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                p.WaitForExit(5000);
+                return p.ExitCode;
+            }
+        }
+
+        // --- Hooks ---
         private void SetupHooks()
         {
             _kbProc = KeyboardHookCallback;
             _mouseProc = MouseHookCallback;
+            _winEventProc = WinEventCallback;
+
             using (var curProc = Process.GetCurrentProcess())
             using (var curMod = curProc.MainModule)
             {
                 _kbHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, _kbProc, Native.GetModuleHandle(curMod.ModuleName), 0);
             }
-            Logger.Log("WH_KEYBOARD_LL installed: handle=" + _kbHook);
+            _winEventHook = Native.SetWinEventHook(
+                Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, _winEventProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+
+            Logger.Log("Hooks installed: kb=" + _kbHook + " winEvent=" + _winEventHook);
         }
 
-        private void InstallMouseHook()
+        private void EnsureMouseHook()
         {
             if (_mouseHook != IntPtr.Zero) return;
             using (var curProc = Process.GetCurrentProcess())
@@ -324,12 +764,37 @@ namespace ClipboardPinsPanel
             }
         }
 
-        private void RemoveMouseHook()
+        private void RemoveMouseHookIfIdle()
         {
+            if (_panel.Visible || _winVOpen) return;
             if (_mouseHook != IntPtr.Zero)
             {
                 Native.UnhookWindowsHookEx(_mouseHook);
                 _mouseHook = IntPtr.Zero;
+            }
+        }
+
+        private void WinEventCallback(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            if (eventType == Native.EVENT_SYSTEM_FOREGROUND && hwnd != IntPtr.Zero && !_panel.IsDisposed)
+            {
+                try { Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_FG_CHANGED, hwnd, IntPtr.Zero); }
+                catch { }
+            }
+        }
+
+        private void OnForegroundChanged(IntPtr hwnd)
+        {
+            if (hwnd == _panel.Handle || _panel.IsPreviewWindow(hwnd)) return;
+
+            if (_winVOpen)
+            {
+                string procName = Native.GetWindowProcessName(hwnd);
+                bool isTih = string.Equals(procName, "TextInputHost", StringComparison.OrdinalIgnoreCase);
+                if (!isTih && hwnd != _winVTargetHwnd)
+                {
+                    DisarmWinV("foreground changed to " + procName);
+                }
             }
         }
 
@@ -338,40 +803,145 @@ namespace ClipboardPinsPanel
             if (nCode >= 0)
             {
                 int msg = wParam.ToInt32();
-                int vk = Marshal.ReadInt32(lParam);
                 bool keyDown = (msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN);
-                bool keyUp = (msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP);
+                int vk = Marshal.ReadInt32(lParam, 0);
+                IntPtr extra = Marshal.ReadIntPtr(lParam, 16);
 
-                if (vk == Native.VK_LWIN)
+                // Ignore our own synthetic keystrokes
+                if (extra == INJECTED_TAG)
                 {
-                    if (keyDown) _lWinDown = true;
-                    else if (keyUp) _lWinDown = false;
+                    return Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
                 }
-                else if (vk == Native.VK_RWIN)
+
+                if (keyDown)
                 {
-                    if (keyDown) _rWinDown = true;
-                    else if (keyUp) _rWinDown = false;
-                }
-                else if (vk == Native.VK_V && keyDown && (_lWinDown || _rWinDown))
-                {
-                    bool winActuallyDown = (Native.GetAsyncKeyState(Native.VK_LWIN) & 0x8000) != 0
-                                        || (Native.GetAsyncKeyState(Native.VK_RWIN) & 0x8000) != 0;
-                    bool otherModDown = (Native.GetAsyncKeyState(Native.VK_CONTROL) & 0x8000) != 0
-                                     || (Native.GetAsyncKeyState(Native.VK_MENU) & 0x8000) != 0
-                                     || (Native.GetAsyncKeyState(Native.VK_SHIFT) & 0x8000) != 0;
-                    if (!winActuallyDown)
+                    bool winDown = IsKeyDown(Native.VK_LWIN) || IsKeyDown(Native.VK_RWIN);
+                    bool ctrlDown = IsKeyDown(Native.VK_CONTROL);
+                    bool altDown = IsKeyDown(Native.VK_MENU);
+                    bool shiftDown = IsKeyDown(Native.VK_SHIFT);
+
+                    // Standalone direct toggle: Win + Alt + V (never opens native Win+V!)
+                    if (vk == Native.VK_V && winDown && altDown && !ctrlDown && !shiftDown)
                     {
-                        _lWinDown = false;
-                        _rWinDown = false;
+                        uint now = unchecked((uint)Environment.TickCount);
+                        if (unchecked(now - _lastStandaloneTick) > 180)
+                        {
+                            _lastStandaloneTick = now;
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_TOGGLE_STANDALONE, IntPtr.Zero, IntPtr.Zero);
+                        }
+                        return new IntPtr(1);
                     }
-                    else if (!otherModDown)
+
+                    // Native Win + V detected
+                    if (vk == Native.VK_V && winDown && !altDown && !ctrlDown && !shiftDown)
                     {
-                        Native.PostMessage(_chip.Handle, PinChipForm.WM_WINV_SIGNAL, IntPtr.Zero, IntPtr.Zero);
+                        uint now = unchecked((uint)Environment.TickCount);
+                        if (unchecked(now - _lastWinVTick) > 180)
+                        {
+                            _lastWinVTick = now;
+                            IntPtr fg = Native.GetForegroundWindow();
+                            if (fg != IntPtr.Zero && fg != _panel.Handle && !_panel.IsPreviewWindow(fg))
+                                _lastTargetHwnd = fg;
+
+                            ArmWinV(fg);
+                            if (_settings.Mode == TriggerMode.ParallelWithWinV)
+                            {
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_OPEN_PARALLEL, IntPtr.Zero, IntPtr.Zero);
+                            }
+                        }
+                        return Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
                     }
-                }
-                else if (vk == Native.VK_ESCAPE && keyDown && (_chip.Visible || _drawer.Visible))
-                {
-                    Native.PostMessage(_chip.Handle, PinChipForm.WM_HIDE_SIGNAL, IntPtr.Zero, IntPtr.Zero);
+
+                    // User explicitly asked: "khi mở win v, nhấn chữ p để mở pin"
+                    if (vk == Native.VK_P && _winVOpen && !ctrlDown && !altDown && !shiftDown && !winDown)
+                    {
+                        // Do NOT hijack if user is typing inside our own search box
+                        if (!_panel.IsSearchFocused)
+                        {
+                            _winVOpen = false;
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_OPEN_FROM_WINV_P, IntPtr.Zero, IntPtr.Zero);
+                            return new IntPtr(1); // Swallow 'p' completely!
+                        }
+                    }
+
+                    // Disarm Win+V state on keys that dismiss/complete Win+V
+                    if (_winVOpen)
+                    {
+                        if (vk == Native.VK_ESCAPE)
+                        {
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_WINV_DISARM, new IntPtr(1), IntPtr.Zero);
+                        }
+                        else if (vk == Native.VK_RETURN)
+                        {
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_WINV_DISARM, new IntPtr(2), IntPtr.Zero);
+                        }
+                        else if (winDown && vk != Native.VK_LWIN && vk != Native.VK_RWIN && vk != Native.VK_V)
+                        {
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_WINV_DISARM, new IntPtr(3), IntPtr.Zero);
+                        }
+                        else if (ctrlDown && vk != Native.VK_CONTROL && vk != Native.VK_LCONTROL && vk != Native.VK_RCONTROL)
+                        {
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_WINV_DISARM, new IntPtr(4), IntPtr.Zero);
+                        }
+                        else if (vk == Native.VK_UP || vk == Native.VK_DOWN || vk == Native.VK_LEFT || vk == Native.VK_RIGHT || vk == Native.VK_TAB)
+                        {
+                            _winVLastActivityTs = Stopwatch.GetTimestamp();
+                        }
+                    }
+
+                    // Keyboard control when our panel is visible (and NOT typing in search box)
+                    if (_panel.Visible && !_panel.IsSearchFocused)
+                    {
+                        if (vk == Native.VK_ESCAPE)
+                        {
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_HIDE_SIGNAL, IntPtr.Zero, IntPtr.Zero);
+                            return new IntPtr(1);
+                        }
+                        if (!ctrlDown && !altDown && !winDown)
+                        {
+                            if (vk == Native.VK_DOWN)
+                            {
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(1), IntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                            if (vk == Native.VK_UP)
+                            {
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(2), IntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                            if (vk == Native.VK_RETURN)
+                            {
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(3), IntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                            if (vk == Native.VK_TAB)
+                            {
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(4), IntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                            if (vk >= Native.VK_1 && vk <= Native.VK_9 && !shiftDown)
+                            {
+                                int digit = (vk - Native.VK_1) + 1;
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(100 + digit), IntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                            if (vk == Native.VK_OEM_2 && !shiftDown) // '/' focuses search
+                            {
+                                Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(5), IntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                        }
+                        if (ctrlDown && vk == Native.VK_F && !altDown && !winDown)
+                        {
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(5), IntPtr.Zero);
+                            return new IntPtr(1);
+                        }
+                    }
+                    else if (_panel.Visible && _panel.IsSearchFocused && vk == Native.VK_ESCAPE)
+                    {
+                        Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_HIDE_SIGNAL, IntPtr.Zero, IntPtr.Zero);
+                        return new IntPtr(1);
+                    }
                 }
             }
             return Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
@@ -379,36 +949,263 @@ namespace ClipboardPinsPanel
 
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && (_chip.Visible || _drawer.Visible))
+            if (nCode >= 0)
             {
                 int msg = wParam.ToInt32();
                 int x = Marshal.ReadInt32(lParam, 0);
                 int y = Marshal.ReadInt32(lParam, 4);
                 var pt = new DrawingPoint(x, y);
 
-                if (msg == Native.WM_MOUSEWHEEL && _drawer.Visible && _drawer.Bounds.Contains(pt))
+                if (msg == Native.WM_MOUSEWHEEL && _panel.Visible && _panel.Bounds.Contains(pt))
                 {
                     int mouseData = Marshal.ReadInt32(lParam, 8);
                     short delta = (short)((mouseData >> 16) & 0xFFFF);
-                    Native.PostMessage(_drawer.Handle, PinDrawerForm.WM_WHEEL_SCROLL, new IntPtr(delta), IntPtr.Zero);
-                    // Swallow wheel so the editor behind doesn't scroll!
-                    return new IntPtr(1);
+                    Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_WHEEL_SCROLL, new IntPtr(delta), IntPtr.Zero);
+                    return new IntPtr(1); // Swallow wheel so background app never scrolls
+                }
+
+                if (msg == Native.WM_MOUSEWHEEL && _winVOpen)
+                {
+                    _winVLastActivityTs = Stopwatch.GetTimestamp();
                 }
 
                 if (msg == Native.WM_LBUTTONDOWN || msg == Native.WM_RBUTTONDOWN || msg == Native.WM_MBUTTONDOWN)
                 {
-                    bool inChip = _chip.Visible && _chip.Bounds.Contains(pt);
-                    bool inDrawer = _drawer.Visible && _drawer.Bounds.Contains(pt);
-                    bool inNative = _lastNativePopupRect.HasValue && _lastNativePopupRect.Value.Contains(pt);
-                    if (!inChip && !inDrawer && !inNative)
+                    bool inPanel = _panel.Visible && _panel.Bounds.Contains(pt);
+                    bool inPreview = _panel.IsPointInPreview(pt);
+                    if (_panel.Visible && !inPanel && !inPreview && !_settings.KeepOpen)
                     {
-                        Native.PostMessage(_chip.Handle, PinChipForm.WM_HIDE_SIGNAL, IntPtr.Zero, IntPtr.Zero);
+                        Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_HIDE_SIGNAL, IntPtr.Zero, IntPtr.Zero);
+                    }
+                    else if (_panel.Visible && !inPanel && !inPreview && _panel.IsSearchFocused)
+                    {
+                        Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_NAV_KEY, new IntPtr(6), IntPtr.Zero);
+                    }
+
+                    // If user clicks outside Win+V popup (Wait: after 350ms grace period from opening Win+V)
+                    if (_winVOpen && !inPanel && !inPreview)
+                    {
+                        double ageMs = (Stopwatch.GetTimestamp() - _winVArmedTs) * 1000.0 / Stopwatch.Frequency;
+                        if (ageMs > 350)
+                        {
+                            // Wait briefly in monitor tick to check if Win+V stayed uncloaked or closed
+                            _winVLastActivityTs = Stopwatch.GetTimestamp() - (long)(Stopwatch.Frequency * 0.1);
+                            Native.PostMessage(_panel.Handle, ClipboardPanelForm.WM_WINV_DISARM, new IntPtr(9), IntPtr.Zero);
+                        }
                     }
                 }
             }
             return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
 
+        private static bool IsKeyDown(int vk)
+        {
+            return (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+        }
+
+        private void ArmWinV(IntPtr targetHwnd)
+        {
+            _winVOpen = true;
+            _winVSawUncloaked = false;
+            _winVTargetHwnd = targetHwnd;
+            _winVArmedTs = Stopwatch.GetTimestamp();
+            _winVLastActivityTs = _winVArmedTs;
+
+            if (_tihCoreHwnd == IntPtr.Zero || !Native.IsWindow(_tihCoreHwnd))
+            {
+                _tihCoreHwnd = Native.FindTextInputHostCoreWindow();
+            }
+
+            if (!_testMode)
+            {
+                EnsureMouseHook();
+                _winVMonitorTimer.Start();
+            }
+            Logger.Log("Win+V armed (mode=" + _settings.Mode + ", target=0x" + targetHwnd.ToInt64().ToString("X") + ", tih=0x" + _tihCoreHwnd.ToInt64().ToString("X") + ")");
+        }
+
+        private void DisarmWinV(string reason)
+        {
+            if (!_winVOpen && !_winVMonitorTimer.Enabled) return;
+            _winVOpen = false;
+            _winVSawUncloaked = false;
+            _winVMonitorTimer.Stop();
+            RemoveMouseHookIfIdle();
+            if (!_testMode) Logger.Log("Win+V disarmed: " + reason);
+        }
+
+        private void OnWinVMonitorTick(object sender, EventArgs e)
+        {
+            if (!_winVOpen)
+            {
+                _winVMonitorTimer.Stop();
+                return;
+            }
+
+            double ageMs = (Stopwatch.GetTimestamp() - _winVArmedTs) * 1000.0 / Stopwatch.Frequency;
+            double idleMs = (Stopwatch.GetTimestamp() - _winVLastActivityTs) * 1000.0 / Stopwatch.Frequency;
+
+            if (_tihCoreHwnd != IntPtr.Zero && Native.IsWindow(_tihCoreHwnd))
+            {
+                int cloaked = Native.GetWindowCloaked(_tihCoreHwnd);
+                if (cloaked == 0)
+                {
+                    if (!_winVSawUncloaked)
+                    {
+                        _winVSawUncloaked = true;
+                        Logger.Log("TextInputHost uncloaked at +" + ageMs.ToString("0") + "ms");
+                    }
+                }
+                else if (_winVSawUncloaked && ageMs > 250)
+                {
+                    DisarmWinV("TextInputHost re-cloaked");
+                    return;
+                }
+            }
+
+            double maxIdle = _winVSawUncloaked ? 15000.0 : 8000.0;
+            if (idleMs > maxIdle)
+            {
+                DisarmWinV("timeout (" + maxIdle.ToString("0") + "ms)");
+            }
+        }
+
+        private void OnOpenFromWinVP()
+        {
+            Logger.Log("Win+V -> P pressed! Closing native Win+V and opening Pin panel (0ms)");
+            DisarmWinV("switched to Pin panel via P");
+
+            // Dismiss native Win+V cleanly (tagged so our hook ignores it)
+            Native.SendKeyTap(Native.VK_ESCAPE, INJECTED_TAG);
+
+            _panel.RefreshThemeIfChanged();
+            _panel.SetTab(PanelTab.Pinned);
+            ShowPanelInternal("Win+V -> P", true);
+        }
+
+        private void OnOpenParallelFromWinV()
+        {
+            Logger.Log("Win+V parallel mode -> opening Pin panel");
+            if (_panel.Visible)
+            {
+                _panel.RaiseTopMost();
+                StartTopMostReassert();
+                return;
+            }
+            _panel.RefreshThemeIfChanged();
+            ShowPanelInternal("Win+V parallel", true);
+        }
+
+        private void OnToggleStandalone()
+        {
+            if (_panel.Visible)
+            {
+                HideAll("standalone toggle");
+                return;
+            }
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg != IntPtr.Zero && fg != _panel.Handle && !_panel.IsPreviewWindow(fg))
+                _lastTargetHwnd = fg;
+
+            _panel.RefreshThemeIfChanged();
+            ShowPanelInternal("standalone", false);
+        }
+
+        private void OnHideSignal()
+        {
+            if (_panel.IsSearchFocused && !string.IsNullOrEmpty(_panel.SearchQuery))
+            {
+                _panel.ClearSearchAndBlur();
+                return;
+            }
+            HideAll("hide signal");
+        }
+
+        private void OnPanelNavKey(int code)
+        {
+            if (code == 1) _panel.MoveSelection(1);
+            else if (code == 2) _panel.MoveSelection(-1);
+            else if (code == 3) _panel.ActivateSelected();
+            else if (code == 4) _panel.ToggleTab();
+            else if (code == 5) _panel.FocusSearch();
+            else if (code == 6) _panel.BlurSearch();
+            else if (code >= 101 && code <= 109) _panel.ActivateIndex(code - 101);
+        }
+
+        private void ShowPanelInternal(string source, bool reassertTopMost)
+        {
+            var pt = ComputePanelPosition();
+            _panel.ResetForShow();
+            _panel.ShowNoActivateAt(pt.X, pt.Y);
+            EnsureMouseHook();
+
+            if (reassertTopMost)
+            {
+                StartTopMostReassert();
+            }
+
+            if (!_testMode) Logger.Log("Panel shown (" + source + ") at (" + pt.X + "," + pt.Y + ") " + _panel.Width + "x" + _panel.Height);
+        }
+
+        private void StartTopMostReassert()
+        {
+            _topMostTicksLeft = 6; // ~480ms
+            _topMostTimer.Stop();
+            _topMostTimer.Start();
+        }
+
+        private void OnTopMostTimerTick(object sender, EventArgs e)
+        {
+            if (!_panel.Visible || _topMostTicksLeft-- <= 0)
+            {
+                _topMostTimer.Stop();
+                return;
+            }
+            _panel.RaiseTopMost();
+        }
+
+        private DrawingPoint ComputeDefaultTopRight()
+        {
+            var scr = Screen.FromPoint(Cursor.Position).WorkingArea;
+            float scale = Native.GetWindowDpi(_panel.Handle) / 96f;
+            int margin = Math.Max(10, (int)Math.Round(16 * scale));
+            int x = scr.Right - _panel.Width - margin;
+            int y = scr.Top + margin;
+            return ClampToWorkingArea(scr, x, y);
+        }
+
+        private DrawingPoint ComputePanelPosition()
+        {
+            if (_settings.HasCustomPos)
+            {
+                var pt = new DrawingPoint(_settings.CustomX, _settings.CustomY);
+                var scr = Screen.FromPoint(pt).WorkingArea;
+                return ClampToWorkingArea(scr, pt.X, pt.Y);
+            }
+            return ComputeDefaultTopRight();
+        }
+
+        private DrawingPoint ClampToWorkingArea(Rectangle scr, int x, int y)
+        {
+            int maxX = scr.Right - _panel.Width;
+            int maxY = scr.Bottom - _panel.Height;
+            if (x > maxX) x = maxX;
+            if (x < scr.Left) x = scr.Left;
+            if (y > maxY) y = maxY;
+            if (y < scr.Top) y = scr.Top;
+            return new DrawingPoint(x, y);
+        }
+
+        private void HideAll(string reason)
+        {
+            _topMostTimer.Stop();
+            bool wasVis = _panel.Visible;
+            _panel.HideFast();
+            RemoveMouseHookIfIdle();
+            if (wasVis && !_testMode) Logger.Log("Hidden: " + reason);
+        }
+
+        // --- Data Loading ---
         private void SetupWatchers()
         {
             try
@@ -417,7 +1214,7 @@ namespace ClipboardPinsPanel
             }
             catch (Exception ex)
             {
-                Logger.Log("WinRTClipboard.HistoryChanged failed: " + ex.Message);
+                Logger.Log("HistoryChanged hook error: " + ex.Message);
             }
 
             try
@@ -445,20 +1242,20 @@ namespace ClipboardPinsPanel
 
         private void ScheduleReload(int delayMs)
         {
-            if (_chip.IsDisposed) return;
+            if (_panel.IsDisposed) return;
             try
             {
-                _chip.BeginInvoke((Action)(() =>
+                _panel.BeginInvoke((Action)(() =>
                 {
                     _reloadDebounce.Stop();
-                    _reloadDebounce.Interval = Math.Max(50, delayMs);
+                    _reloadDebounce.Interval = Math.Max(60, delayMs);
                     _reloadDebounce.Start();
                 }));
             }
             catch { }
         }
 
-        private static readonly System.Reflection.MethodInfo AsTaskGeneric =
+        private static readonly MethodInfo AsTaskGeneric =
             typeof(System.WindowsRuntimeSystemExtensions).GetMethods()
                 .First(m => m.Name == "AsTask" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType.Name == "IAsyncOperation`1");
 
@@ -468,7 +1265,7 @@ namespace ClipboardPinsPanel
             return (Task<T>)mi.Invoke(null, new[] { op });
         }
 
-        private async void BeginLoadPins()
+        private async void BeginLoadItems(bool userTriggered)
         {
             if (_isLoading)
             {
@@ -478,78 +1275,114 @@ namespace ClipboardPinsPanel
             _isLoading = true;
             _reloadPending = false;
 
-            var list = new List<PinEntry>();
+            bool success = false;
+            var pinned = new List<ClipEntry>();
+            var recent = new List<ClipEntry>();
+
             try
             {
                 var pinnedIds = await Task.Run(() => ReadPinnedGuidSet());
-                var res = await AwaitOp<WinRTHistoryItemsResult>(WinRTClipboard.GetHistoryItemsAsync());
+                WinRTHistoryItemsResult res = await AwaitOp<WinRTHistoryItemsResult>(WinRTClipboard.GetHistoryItemsAsync());
+
+                // Transient retry if Windows clipboard service was briefly busy
+                if (res == null || res.Status != WinRTHistoryStatus.Success)
+                {
+                    await Task.Delay(250);
+                    res = await AwaitOp<WinRTHistoryItemsResult>(WinRTClipboard.GetHistoryItemsAsync());
+                }
+
                 if (res != null && res.Status == WinRTHistoryStatus.Success && res.Items != null)
                 {
+                    success = true;
+                    var validIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
                     foreach (var item in res.Items)
                     {
-                        if (!pinnedIds.Contains(item.Id)) continue;
-                        var entry = await BuildPinEntryAsync(item);
-                        if (entry != null) list.Add(entry);
+                        validIds.Add(item.Id);
+                        bool isPin = pinnedIds.Contains(item.Id);
+                        var entry = await BuildEntryAsync(item, isPin);
+                        if (entry != null)
+                        {
+                            if (isPin) pinned.Add(entry);
+                            else recent.Add(entry);
+                        }
                     }
+
+                    // Prune stale cached thumbnails
+                    lock (_thumbLock)
+                    {
+                        var stale = _thumbCache.Keys.Where(k => !validIds.Contains(k)).ToList();
+                        foreach (var k in stale)
+                        {
+                            if (_thumbCache[k] != null) _thumbCache[k].Dispose();
+                            _thumbCache.Remove(k);
+                        }
+                    }
+                }
+                else
+                {
+                    Logger.Log("GetHistoryItemsAsync status=" + (res == null ? "null" : res.Status.ToString()));
                 }
             }
             catch (Exception ex)
             {
-                Logger.Log("LoadPins error: " + ex.Message);
+                Logger.Log("LoadItems error: " + ex.Message);
             }
 
-            list.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+            if (success)
+            {
+                pinned.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                recent.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
 
-            try
-            {
-                _cachedPins = list;
-                _chip.SetCount(list.Count);
-                _drawer.SetPins(list);
-                _miCount.Text = "Đã ghim: " + list.Count + " mục";
-                _tray.Text = "Clipboard Pins (" + list.Count + " mục) — Win+V";
-                Logger.Log("Loaded pins into RAM: count=" + list.Count);
+                _pinnedItems = pinned;
+                _recentItems = recent;
+                _panel.SetItems(pinned, recent);
+                _miSummary.Text = "Đã ghim: " + pinned.Count + " · Gần đây: " + recent.Count;
+                _tray.Text = "Clipboard Pins (" + pinned.Count + " ghim) · v" + AppInfo.Version;
+                if (userTriggered)
+                {
+                    _panel.ShowToast("✓ Đã làm mới (" + pinned.Count + " ghim, " + recent.Count + " gần đây)", false);
+                }
+                Logger.Log("Loaded items: pinned=" + pinned.Count + " recent=" + recent.Count);
             }
-            catch (Exception ex)
+            else if (userTriggered)
             {
-                Logger.Log("UpdatePins error: " + ex.Message);
+                _panel.ShowToast("Không đọc được Clipboard lúc này", true);
             }
-            finally
-            {
-                InitialLoadComplete = true;
-                _isLoading = false;
-                if (_reloadPending) ScheduleReload(120);
-            }
+
+            InitialLoadComplete = true;
+            _isLoading = false;
+            if (_reloadPending) ScheduleReload(120);
         }
 
         private HashSet<string> ReadPinnedGuidSet()
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!Directory.Exists(_pinnedRoot)) return set;
-
             foreach (var userDir in Directory.GetDirectories(_pinnedRoot))
             {
                 foreach (var itemDir in Directory.GetDirectories(userDir))
                 {
                     var name = Path.GetFileName(itemDir);
                     if (!string.IsNullOrEmpty(name) && name.StartsWith("{") && name.EndsWith("}"))
-                    {
                         set.Add(name);
-                    }
                 }
             }
             return set;
         }
 
-        private async Task<PinEntry> BuildPinEntryAsync(WinRTHistoryItem item)
+        private async Task<ClipEntry> BuildEntryAsync(WinRTHistoryItem item, bool isPinned)
         {
-            var entry = new PinEntry
+            var entry = new ClipEntry
             {
                 Id = item.Id,
+                IsPinned = isPinned,
                 Timestamp = item.Timestamp,
                 RawItem = item,
                 KindTag = "ITEM",
-                Preview = "(mục đã ghim)",
-                FullText = ""
+                Preview = "(mục clipboard)",
+                FullText = "",
+                SearchText = ""
             };
 
             try
@@ -561,323 +1394,130 @@ namespace ClipboardPinsPanel
                     entry.FullText = text ?? "";
                     entry.KindTag = content.Contains(WinRTStandardDataFormats.Html) ? "HTML" : "TEXT";
                     entry.Preview = MakePreview(entry.FullText);
+                    entry.SearchText = entry.FullText.ToLowerInvariant();
                 }
                 else if (content.Contains(WinRTStandardDataFormats.Bitmap))
                 {
                     entry.KindTag = "IMG";
-                    entry.Preview = "Hình ảnh đã ghim";
+                    entry.Preview = "Hình ảnh";
+                    entry.SearchText = "hình ảnh image anh bitmap img";
+                    entry.Thumbnail = await GetOrLoadThumbnailAsync(item.Id, content);
+                }
+                else if (content.Contains(WinRTStandardDataFormats.StorageItems))
+                {
+                    var files = await AwaitOp<IReadOnlyList<WinRTStorageItem>>(content.GetStorageItemsAsync());
+                    entry.KindTag = "FILES";
+                    if (files != null && files.Count > 0)
+                    {
+                        var names = files.Take(3).Select(f => f.Name).ToArray();
+                        entry.FullText = string.Join(Environment.NewLine, files.Select(f => f.Path).ToArray());
+                        entry.Preview = string.Join(", ", names) + (files.Count > 3 ? " (+" + (files.Count - 3) + ")" : "");
+                        entry.SearchText = entry.FullText.ToLowerInvariant();
+                    }
+                    else
+                    {
+                        entry.Preview = "Tệp đính kèm";
+                        entry.SearchText = "file tep";
+                    }
                 }
                 else if (content.Contains(WinRTStandardDataFormats.Html))
                 {
                     entry.KindTag = "HTML";
-                    entry.Preview = "Nội dung HTML đã ghim";
+                    entry.Preview = "Nội dung HTML";
+                    entry.SearchText = "html";
                 }
             }
             catch { }
             return entry;
         }
 
+        private async Task<Bitmap> GetOrLoadThumbnailAsync(string id, Windows.ApplicationModel.DataTransfer.DataPackageView content)
+        {
+            lock (_thumbLock)
+            {
+                Bitmap existing;
+                if (_thumbCache.TryGetValue(id, out existing)) return existing;
+            }
+
+            try
+            {
+                WinRTRandomAccessStreamRef bmpRef = await AwaitOp<WinRTRandomAccessStreamRef>(content.GetBitmapAsync());
+                if (bmpRef == null) return null;
+                WinRTRandomAccessStreamContent stream = await AwaitOp<WinRTRandomAccessStreamContent>(bmpRef.OpenReadAsync());
+                if (stream == null) return null;
+
+                ulong size = stream.Size;
+                if (size == 0 || size > 20 * 1024 * 1024) return null;
+                uint uSize = (uint)size;
+                byte[] bytes = new byte[uSize];
+                using (var reader = new Windows.Storage.Streams.DataReader(stream.GetInputStreamAt(0)))
+                {
+                    await AwaitOp<uint>(reader.LoadAsync(uSize));
+                    reader.ReadBytes(bytes);
+                }
+
+                using (var netStream = new MemoryStream(bytes))
+                using (var full = Image.FromStream(netStream))
+                {
+                    int maxW = 360;
+                    int maxH = 140;
+                    double ratio = Math.Min((double)maxW / Math.Max(1, full.Width), (double)maxH / Math.Max(1, full.Height));
+                    if (ratio > 1.0) ratio = 1.0;
+                    int tw = Math.Max(16, (int)Math.Round(full.Width * ratio));
+                    int th = Math.Max(16, (int)Math.Round(full.Height * ratio));
+
+                    var thumb = new Bitmap(tw, th, PixelFormat.Format32bppArgb);
+                    using (var g = Graphics.FromImage(thumb))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(full, 0, 0, tw, th);
+                    }
+
+                    lock (_thumbLock)
+                    {
+                        Bitmap prev;
+                        if (_thumbCache.TryGetValue(id, out prev) && prev != null) prev.Dispose();
+                        _thumbCache[id] = thumb;
+                    }
+                    return thumb;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("Thumbnail load failed: " + ex.Message);
+                return null;
+            }
+        }
+
         private static string MakePreview(string text)
         {
             if (string.IsNullOrEmpty(text)) return "(trống)";
-            var s = text.Replace("\r\n", " ↵ ").Replace("\n", " ↵ ").Replace("\r", " ↵ ").Replace("\t", " ");
-            while (s.Contains("  ")) s = s.Replace("  ", " ");
-            s = s.Trim();
-            if (s.Length > 120) s = s.Substring(0, 120) + "…";
-            return s;
+            var normalized = text.Replace("\r\n", "\n").Replace("\r", "\n");
+            var lines = normalized.Split('\n');
+            var clean = new List<string>();
+            foreach (var raw in lines)
+            {
+                var line = raw.Trim();
+                if (line.Length == 0) continue;
+                while (line.Contains("  ")) line = line.Replace("  ", " ");
+                clean.Add(line);
+                if (clean.Count >= 4) break;
+            }
+            if (clean.Count == 0) return "(chỉ khoảng trắng)";
+            string joined = string.Join("\n", clean.ToArray());
+            if (joined.Length > 260) joined = joined.Substring(0, 260) + "…";
+            return joined;
         }
 
-        private void OnWinVSignal()
+        // --- Actions ---
+        private void OnItemAction(ClipEntry entry, bool copyOnly)
         {
-            long now = Environment.TickCount;
-            if (unchecked(now - _lastWinVTick) < 180) return;
-            _lastWinVTick = now;
-
-            if (_chip.Visible || _drawer.Visible)
-            {
-                HideAll("Win+V toggle");
-                return;
-            }
-
-            _lastTargetHwnd = Native.GetForegroundWindow();
-            _lastNativePopupRect = null;
-            DrawingPoint anchor;
-            if (!TryGetCaretScreenPoint(_lastTargetHwnd, out anchor))
-                anchor = Cursor.Position;
-
-            Logger.Log("Win+V signal -> show pin drawer at fixed top-right");
-            ShowFixedTopRight();
-        }
-
-        private void ShowFixedTopRight()
-        {
-            var scr = Screen.FromPoint(Cursor.Position).WorkingArea;
-            float scale = Native.GetWindowDpi(_drawer.Handle) / 96f;
-            int margin = Math.Max(12, (int)Math.Round(16 * scale));
-            int gap = Math.Max(6, (int)Math.Round(6 * scale));
-
-            int chipX = scr.Right - _chip.Width - margin;
-            int chipY = scr.Top + margin;
-
-            _snapTimer.Stop();
-            _chip.SetExpanded(true);
-            _chip.ShowNoActivateAt(chipX, chipY);
-            InstallMouseHook();
-
-            int drawerX = scr.Right - _drawer.Width - margin;
-            int drawerY = chipY + _chip.Height + gap;
-            if (drawerY + _drawer.Height > scr.Bottom - margin)
-                drawerY = Math.Max(scr.Top + margin, scr.Bottom - _drawer.Height - margin);
-
-            _drawer.ShowNoActivateAt(drawerX, drawerY);
-        }
-
-        private void ShowChipNear(DrawingPoint pt, bool snapToNative)
-        {
-            var scr = Screen.FromPoint(pt).WorkingArea;
-            float scale = Native.GetWindowDpi(_chip.Handle) / 96f;
-            int gap = Math.Max(6, (int)Math.Round(6 * scale));
-            int estNativeW = (int)Math.Round(360 * scale);
-            int x = (_dockPref == DockPreference.Left)
-                ? pt.X - gap - _chip.Width
-                : pt.X + estNativeW + gap;
-            if (x + _chip.Width > scr.Right) x = pt.X - gap - _chip.Width;
-            if (x < scr.Left) x = scr.Right - _chip.Width - gap;
-            int y = pt.Y;
-            if (y + _chip.Height > scr.Bottom) y = scr.Bottom - _chip.Height - gap;
-            if (y < scr.Top) y = scr.Top + gap;
-
-            _chip.SetExpanded(false);
-            _chip.ShowNoActivateAt(x, y);
-            InstallMouseHook();
-
-            if (snapToNative)
-            {
-                _snapTicksLeft = 20; // ~800ms
-                _snapTimer.Stop();
-                _snapTimer.Start();
-            }
-        }
-
-        private void OnChipClicked()
-        {
-            if (_drawer.Visible)
-            {
-                _drawer.HideFast();
-                _chip.SetExpanded(false);
-            }
-            else
-            {
-                OpenDrawerBesideChip();
-            }
-        }
-
-        private void OpenDrawerBesideChip()
-        {
-            _chip.SetExpanded(true);
-            var chipRc = _chip.Bounds;
-            var scr = Screen.FromRectangle(chipRc).WorkingArea;
-            float scale = Native.GetWindowDpi(_drawer.Handle) / 96f;
-            int gap = Math.Max(6, (int)Math.Round(6 * scale));
-            int dw = _drawer.Width;
-            int dh = _drawer.Height;
-
-            int x = chipRc.Left;
-            if (x + dw > scr.Right) x = chipRc.Right - dw;
-            if (x < scr.Left) x = scr.Left + gap;
-
-            int y = chipRc.Bottom + gap;
-            if (y + dh > scr.Bottom)
-            {
-                y = chipRc.Top - gap - dh;
-                if (y < scr.Top) y = scr.Bottom - dh - gap;
-            }
-
-            _drawer.ShowNoActivateAt(x, y);
-        }
-
-        private void OnSnapTimerTick(object sender, EventArgs e)
-        {
-            if (!_chip.Visible || _snapTicksLeft-- <= 0)
-            {
-                _snapTimer.Stop();
-                return;
-            }
-            if (_snapInFlight) return;
-            _snapInFlight = true;
-
-            Task.Run(() =>
-            {
-                Rect? found = null;
-                try
-                {
-                    found = TryFindWinVPopupRect();
-                }
-                catch (Exception ex)
-                {
-                    Logger.Log("Snap error: " + ex.Message);
-                }
-
-                try
-                {
-                    _chip.BeginInvoke((Action)(() =>
-                    {
-                        _snapInFlight = false;
-                        if (!_chip.Visible || !found.HasValue) return;
-                        _lastNativePopupRect = found.Value;
-                        PositionChipBesideNative(found.Value);
-                        _snapTimer.Stop();
-                        Logger.Log("Snapped pill beside Win+V: (" + found.Value.Left + "," + found.Value.Top + ")-(" + found.Value.Right + "," + found.Value.Bottom + ")");
-                    }));
-                }
-                catch { _snapInFlight = false; }
-            });
-        }
-
-        private void PositionChipBesideNative(Rect anchor)
-        {
-            var scr = Screen.FromPoint(new DrawingPoint(anchor.Left + anchor.Width / 2, anchor.Top + anchor.Height / 2)).WorkingArea;
-            float scale = Native.GetWindowDpi(_chip.Handle) / 96f;
-            int gap = Math.Max(6, (int)Math.Round(6 * scale));
-
-            int x;
-            bool goRight = (_dockPref == DockPreference.Right) || (_dockPref == DockPreference.Auto && anchor.Right + gap + _chip.Width <= scr.Right);
-            if (_dockPref == DockPreference.Left)
-            {
-                x = anchor.Left - gap - _chip.Width;
-                if (x < scr.Left) x = anchor.Right + gap;
-            }
-            else if (goRight && anchor.Right + gap + _chip.Width <= scr.Right)
-            {
-                x = anchor.Right + gap;
-            }
-            else
-            {
-                x = anchor.Left - gap - _chip.Width;
-                if (x < scr.Left) x = scr.Right - _chip.Width - gap;
-            }
-
-            int y = anchor.Top;
-            if (y + _chip.Height > scr.Bottom) y = scr.Bottom - _chip.Height - gap;
-            if (y < scr.Top) y = scr.Top + gap;
-
-            Native.SetWindowPos(_chip.Handle, Native.HWND_TOPMOST, x, y, 0, 0,
-                Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-
-            if (_drawer.Visible)
-            {
-                OpenDrawerBesideChip();
-            }
-        }
-
-        private static Rect? TryFindWinVPopupRect()
-        {
-            // Strategy 1: Search RootElement direct children for "Emoji and more" / "Clipboard"
-            var walker = TreeWalker.ControlViewWalker;
-            var rootChild = walker.GetFirstChild(AutomationElement.RootElement);
-            int guard = 0;
-            while (rootChild != null && guard++ < 80)
-            {
-                try
-                {
-                    string name = rootChild.Current.Name ?? "";
-                    if (name.IndexOf("Emoji", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        name.IndexOf("Clipboard", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        var r = rootChild.Current.BoundingRectangle;
-                        if (!r.IsEmpty && r.Width >= 220 && r.Width <= 750 && r.Height >= 220 && r.Height <= 1050)
-                        {
-                            return new Rect((int)Math.Round(r.Left), (int)Math.Round(r.Top),
-                                            (int)Math.Round(r.Right), (int)Math.Round(r.Bottom));
-                        }
-                    }
-                    rootChild = walker.GetNextSibling(rootChild);
-                }
-                catch { break; }
-            }
-
-            // Strategy 2: Inspect TextInputHost CoreWindow children regardless of cloak state
-            var hosts = Native.FindAllTextInputHostWindows();
-            foreach (var h in hosts)
-            {
-                try
-                {
-                    var el = AutomationElement.FromHandle(h);
-                    if (el == null) continue;
-                    var q = new Queue<Tuple<AutomationElement, int>>();
-                    q.Enqueue(Tuple.Create(el, 0));
-                    while (q.Count > 0)
-                    {
-                        var cur = q.Dequeue();
-                        if (cur.Item2 > 4) continue;
-                        var ch = walker.GetFirstChild(cur.Item1);
-                        int cg = 0;
-                        while (ch != null && cg++ < 30)
-                        {
-                            try
-                            {
-                                var r = ch.Current.BoundingRectangle;
-                                if (!r.IsEmpty && !double.IsInfinity(r.Width) && !double.IsInfinity(r.Height))
-                                {
-                                    if (r.Width >= 260 && r.Width <= 720 && r.Height >= 260 && r.Height <= 1020)
-                                    {
-                                        return new Rect((int)Math.Round(r.Left), (int)Math.Round(r.Top),
-                                                        (int)Math.Round(r.Right), (int)Math.Round(r.Bottom));
-                                    }
-                                    if (r.Width > 720 || r.Height > 1020)
-                                        q.Enqueue(Tuple.Create(ch, cur.Item2 + 1));
-                                }
-                                ch = walker.GetNextSibling(ch);
-                            }
-                            catch { break; }
-                        }
-                    }
-                }
-                catch { }
-            }
-            return null;
-        }
-
-        private bool TryGetCaretScreenPoint(IntPtr hwnd, out DrawingPoint pt)
-        {
-            pt = DrawingPoint.Empty;
-            if (hwnd == IntPtr.Zero) return false;
-            try
-            {
-                uint pid;
-                uint tid = Native.GetWindowThreadProcessId(hwnd, out pid);
-                var info = new Native.GUITHREADINFO();
-                info.cbSize = Marshal.SizeOf(info);
-                if (Native.GetGUIThreadInfo(tid, ref info) && info.hwndCaret != IntPtr.Zero)
-                {
-                    var p = new Native.POINT { X = info.rcCaret.Left, Y = info.rcCaret.Bottom };
-                    if (Native.ClientToScreen(info.hwndCaret, ref p) && (p.X != 0 || p.Y != 0))
-                    {
-                        pt = new DrawingPoint(p.X, p.Y);
-                        return true;
-                    }
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        private void HideAll(string reason)
-        {
-            _snapTimer.Stop();
-            _lastNativePopupRect = null;
-            RemoveMouseHook();
-            bool any = _chip.Visible || _drawer.Visible;
-            if (_drawer.Visible) _drawer.HideFast();
-            if (_chip.Visible) _chip.HideFast();
-            _chip.SetExpanded(false);
-            if (any && !_testMode) Logger.Log("Hidden: " + reason);
-        }
-
-        private void OnPinClicked(PinEntry entry)
-        {
+            if (entry == null) return;
             IntPtr targetHwnd = _lastTargetHwnd;
-            HideAll("pin clicked");
+            bool wasWinVOpen = _winVOpen;
+            if (wasWinVOpen) DisarmWinV("item activated");
 
             bool setOk = false;
             try
@@ -892,25 +1532,59 @@ namespace ClipboardPinsPanel
 
             if (!setOk && !string.IsNullOrEmpty(entry.FullText))
             {
-                try { Clipboard.SetText(entry.FullText); }
+                try { Clipboard.SetText(entry.FullText); setOk = true; }
                 catch (Exception ex) { Logger.Log("Clipboard.SetText fallback error: " + ex.Message); }
+            }
+
+            if (copyOnly)
+            {
+                _panel.ShowToast(setOk ? "✓ Đã copy (không dán)" : "Copy thất bại", !setOk);
+                return;
+            }
+
+            if (_settings.KeepOpen)
+            {
+                _panel.ShowToast(setOk ? "✓ Đã dán" : "Dán thất bại", !setOk);
+            }
+            else
+            {
+                HideAll("item pasted");
             }
 
             Task.Run(() =>
             {
                 try
                 {
-                    Native.SendKeyTap(Native.VK_ESCAPE);
-                    Thread.Sleep(55);
-                    if (targetHwnd != IntPtr.Zero && Native.GetForegroundWindow() != targetHwnd)
+                    // ONLY send Esc if native Win+V was actually still open!
+                    if (wasWinVOpen)
+                    {
+                        Native.SendKeyTap(Native.VK_ESCAPE, INJECTED_TAG);
+                        Thread.Sleep(45);
+                    }
+
+                    // Brief wait for user to release modifiers (e.g. if pasted via quick shortcut)
+                    int waitGuard = 0;
+                    while (waitGuard++ < 15 && (IsKeyDown(Native.VK_LWIN) || IsKeyDown(Native.VK_RWIN) || IsKeyDown(Native.VK_MENU)))
+                    {
+                        Thread.Sleep(10);
+                    }
+
+                    if (targetHwnd != IntPtr.Zero && Native.IsWindow(targetHwnd) && Native.GetForegroundWindow() != targetHwnd)
                     {
                         Native.SetForegroundWindow(targetHwnd);
-                        Thread.Sleep(25);
+                        Thread.Sleep(35);
                     }
-                    Native.SendCtrlV();
+
+                    Native.SendCtrlV(INJECTED_TAG);
                 }
                 catch (Exception ex) { Logger.Log("Paste error: " + ex.Message); }
             });
+        }
+
+        private void OnShowFullPreview(ClipEntry entry)
+        {
+            if (entry == null) return;
+            _panel.OpenFullPreview(entry, (copyOnly) => OnItemAction(entry, copyOnly));
         }
 
         private void ExitApp()
@@ -924,6 +1598,13 @@ namespace ClipboardPinsPanel
         {
             if (disposing)
             {
+                _winVMonitorTimer.Stop();
+                _winVMonitorTimer.Dispose();
+                _topMostTimer.Stop();
+                _topMostTimer.Dispose();
+                _reloadDebounce.Stop();
+                _reloadDebounce.Dispose();
+
                 if (_pinWatcher != null)
                 {
                     _pinWatcher.EnableRaisingEvents = false;
@@ -935,13 +1616,29 @@ namespace ClipboardPinsPanel
                     Native.UnhookWindowsHookEx(_kbHook);
                     _kbHook = IntPtr.Zero;
                 }
-                RemoveMouseHook();
-                _reloadDebounce.Dispose();
-                _snapTimer.Dispose();
+                if (_mouseHook != IntPtr.Zero)
+                {
+                    Native.UnhookWindowsHookEx(_mouseHook);
+                    _mouseHook = IntPtr.Zero;
+                }
+                if (_winEventHook != IntPtr.Zero)
+                {
+                    Native.UnhookWinEvent(_winEventHook);
+                    _winEventHook = IntPtr.Zero;
+                }
+
+                lock (_thumbLock)
+                {
+                    foreach (var kv in _thumbCache)
+                    {
+                        if (kv.Value != null) kv.Value.Dispose();
+                    }
+                    _thumbCache.Clear();
+                }
+
                 _tray.Visible = false;
                 _tray.Dispose();
-                _drawer.Dispose();
-                _chip.Dispose();
+                _panel.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -953,44 +1650,139 @@ namespace ClipboardPinsPanel
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                using (var bg = new SolidBrush(Color.FromArgb(255, 37, 99, 235)))
+                using (var bg = new SolidBrush(Color.FromArgb(255, 0, 120, 212)))
                     g.FillEllipse(bg, 2, 2, 28, 28);
-                using (var pen = new Pen(Color.White, 2.5f))
+                using (var pen = new Pen(Color.White, 2.4f))
                 {
-                    g.DrawLine(pen, 16, 8, 16, 20);
-                    g.DrawLine(pen, 11, 13, 21, 13);
-                    g.DrawLine(pen, 16, 20, 16, 24);
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawRectangle(pen, 10, 10, 12, 14);
+                    g.DrawLine(pen, 13, 8, 19, 8);
+                    g.DrawLine(pen, 13, 15, 19, 15);
+                    g.DrawLine(pen, 13, 19, 17, 19);
                 }
                 return Icon.FromHandle(bmp.GetHicon());
             }
         }
     }
 
-    struct Rect
+    sealed class ClipboardPanelForm : Form
     {
-        public int Left, Top, Right, Bottom;
-        public int Width { get { return Right - Left; } }
-        public int Height { get { return Bottom - Top; } }
-        public Rect(int l, int t, int r, int b) { Left = l; Top = t; Right = r; Bottom = b; }
-        public bool Contains(DrawingPoint p) { return p.X >= Left && p.X <= Right && p.Y >= Top && p.Y <= Bottom; }
-    }
+        public const int WM_OPEN_FROM_WINV_P = 0x8000 + 201;
+        public const int WM_OPEN_PARALLEL = 0x8000 + 202;
+        public const int WM_TOGGLE_STANDALONE = 0x8000 + 203;
+        public const int WM_HIDE_SIGNAL = 0x8000 + 204;
+        public const int WM_WHEEL_SCROLL = 0x8000 + 205;
+        public const int WM_NAV_KEY = 0x8000 + 206;
+        public const int WM_FG_CHANGED = 0x8000 + 207;
+        public const int WM_WINV_DISARM = 0x8000 + 208;
+        private const int WM_DPICHANGED = 0x02E0;
+        private const int WM_SETTINGCHANGE = 0x001A;
 
-    sealed class PinChipForm : Form
-    {
-        public const int WM_WINV_SIGNAL = 0x8000 + 100;
-        public const int WM_HIDE_SIGNAL = 0x8000 + 101;
-
-        public event Action WinVSignal;
+        public event Action OpenFromWinVPSignal;
+        public event Action OpenParallelSignal;
+        public event Action ToggleStandaloneSignal;
         public event Action HideSignal;
+        public event Action<int> WheelScrollSignal;
+        public event Action<int> NavKeySignal;
+        public event Action<IntPtr> ForegroundChangedSignal;
+        public event Action<string> KeyWinVDisarmSignal;
+        public event Action<int, int> PositionChanged;
+        public event Action<ClipEntry> RequestPreviewSignal;
 
-        private readonly Action _onClick;
-        private int _count;
-        private bool _hover;
-        private bool _expanded;
+        private readonly AppSettings _settings;
+        private readonly Action<ClipEntry, bool> _onItemAction;
+        private readonly Action _onToggleMode;
+        private readonly Action _onToggleKeepOpen;
+        private readonly Action _onRefresh;
+        private readonly Action _onResetPos;
+        private readonly Action _onClose;
+
+        private FluentTheme _theme = FluentTheme.ReadSystemTheme();
         private float _scale = 1f;
-        private Font _font;
 
-        protected override bool ShowWithoutActivation { get { return true; } }
+        private List<ClipEntry> _pinnedItems = new List<ClipEntry>();
+        private List<ClipEntry> _recentItems = new List<ClipEntry>();
+        private List<CardLayout> _layouts = new List<CardLayout>();
+        private PanelTab _activeTab = PanelTab.Pinned;
+        private string _searchQuery = "";
+        private int _scrollOffset;
+        private int _totalContentH;
+        private int _hoverIndex = -1;
+        private int _selectedIndex = -1;
+        private string _hoverControl = ""; // mode, keep, refresh, close, tab_pin, tab_recent, search_clear, card_copy_i, card_more_i
+        private bool _draggingThumb;
+        private int _dragThumbStartY;
+        private int _dragThumbStartScroll;
+        private bool _draggingWindow;
+        private DrawingPoint _dragWinOffset;
+        private bool _hoverThumb;
+
+        // Layout metrics (DIP-scaled)
+        private int _headerH;
+        private int _tabBarH;
+        private int _searchBarH;
+        private int _footerH;
+        private Rectangle _rcModeBtn, _rcKeepBtn, _rcRefreshBtn, _rcCloseBtn;
+        private Rectangle _rcTabPinned, _rcTabRecent;
+        private Rectangle _rcSearchBox, _rcSearchClear;
+        private int _viewportTop;
+        private int _viewportBottom;
+
+        // Search input (native TextBox for full Vietnamese IME support!)
+        private readonly TextBox _searchBox;
+        private bool _searchFocused;
+        private bool _allowActivateOnce;
+
+        // Toast
+        private string _toastText = "";
+        private bool _toastIsError;
+        private readonly System.Windows.Forms.Timer _toastTimer;
+
+        // Preview dialog
+        private Form _previewForm;
+
+        // Context menu
+        private readonly ContextMenuStrip _cardMenu;
+        private ClipEntry _menuEntry;
+
+        // Tooltip for header icon buttons
+        private readonly ToolTip _toolTip;
+        private string _lastTipKey = "";
+
+        // Fonts
+        private Font _titleFont;
+        private Font _pillFont;
+        private Font _iconFont;
+        private Font _tabFont;
+        private Font _searchFont;
+        private Font _textFont;
+        private Font _metaFont;
+        private Font _badgeFont;
+        private Font _footerFont;
+
+        struct CardLayout
+        {
+            public Rectangle Rect; // relative to viewport content (y=0 at top of scroll content)
+            public ClipEntry Entry;
+        }
+
+        public FluentTheme Theme { get { return _theme; } }
+        public int ScrollOffset { get { return _scrollOffset; } }
+        public int SelectedIndex { get { return _selectedIndex; } }
+        public int VisibleItemCount { get { return _layouts.Count; } }
+        public bool IsSearchFocused { get { return _searchFocused; } }
+        public string SearchQuery { get { return _searchQuery; } }
+        public int MaxScroll
+        {
+            get
+            {
+                int viewH = Math.Max(1, _viewportBottom - _viewportTop);
+                return Math.Max(0, _totalContentH - viewH);
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return !_allowActivateOnce; } }
 
         protected override CreateParams CreateParams
         {
@@ -1002,64 +1794,322 @@ namespace ClipboardPinsPanel
             }
         }
 
-        public PinChipForm(Action onClick)
+        public ClipboardPanelForm(
+            AppSettings settings,
+            Action<ClipEntry, bool> onItemAction,
+            Action onToggleMode,
+            Action onToggleKeepOpen,
+            Action onRefresh,
+            Action onResetPos,
+            Action onClose)
         {
-            _onClick = onClick;
+            _settings = settings;
+            _onItemAction = onItemAction;
+            _onToggleMode = onToggleMode;
+            _onToggleKeepOpen = onToggleKeepOpen;
+            _onRefresh = onRefresh;
+            _onResetPos = onResetPos;
+            _onClose = onClose;
+
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
             TopMost = true;
             DoubleBuffered = true;
-            Cursor = Cursors.Hand;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            BackColor = Color.FromArgb(255, 32, 32, 38);
-            _font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold);
+            Text = AppInfo.DisplayName + " v" + AppInfo.Version;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = _theme.Surface;
 
-            MouseEnter += (s, e) => { _hover = true; Invalidate(); };
-            MouseLeave += (s, e) => { _hover = false; Invalidate(); };
-            MouseDown += (s, e) => { if (e.Button == MouseButtons.Left) _onClick(); };
+            _searchBox = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = _theme.SearchBg,
+                ForeColor = _theme.TextPrimary,
+                Visible = false
+            };
+            _searchBox.TextChanged += (s, e) =>
+            {
+                _searchQuery = _searchBox.Text ?? "";
+                _scrollOffset = 0;
+                _selectedIndex = -1;
+                RebuildLayout();
+                Invalidate();
+            };
+            _searchBox.GotFocus += (s, e) => { _searchFocused = true; Invalidate(); };
+            _searchBox.LostFocus += (s, e) =>
+            {
+                _searchFocused = false;
+                if (string.IsNullOrEmpty(_searchBox.Text)) _searchBox.Visible = false;
+                Invalidate();
+            };
+            _searchBox.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Down) { e.SuppressKeyPress = true; MoveSelection(1); }
+                else if (e.KeyCode == Keys.Up) { e.SuppressKeyPress = true; MoveSelection(-1); }
+                else if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ActivateSelected(); }
+                else if (e.KeyCode == Keys.Tab) { e.SuppressKeyPress = true; ToggleTab(); }
+            };
+            Controls.Add(_searchBox);
+
+            _cardMenu = new ContextMenuStrip();
+            _cardMenu.Items.Add(new ToolStripMenuItem("Dán ngay", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, false); }));
+            _cardMenu.Items.Add(new ToolStripMenuItem("Chỉ copy (không dán)", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, true); }));
+            _cardMenu.Items.Add(new ToolStripMenuItem("Xem toàn bộ nội dung", null, (s, e) =>
+            {
+                if (_menuEntry != null)
+                {
+                    var h = RequestPreviewSignal;
+                    if (h != null) h(_menuEntry);
+                }
+            }));
+
+            _toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
+            _toastTimer.Tick += (s, e) => { _toastTimer.Stop(); _toastText = ""; Invalidate(); };
+
+            _toolTip = new ToolTip { InitialDelay = 350, ReshowDelay = 120, AutoPopDelay = 5000 };
+
+            InitFonts();
+
+            MouseMove += OnCanvasMouseMove;
+            MouseLeave += OnCanvasMouseLeave;
+            MouseDown += OnCanvasMouseDown;
+            MouseUp += OnCanvasMouseUp;
+        }
+
+        private int S(double dip) { return (int)Math.Round(dip * _scale); }
+
+        private void InitFonts()
+        {
+            DisposeFonts();
+            string family = PickUiFont();
+            _titleFont = new Font(family, 12f, FontStyle.Bold);
+            _pillFont = new Font(family, 7.5f, FontStyle.Bold);
+            _iconFont = new Font("Segoe UI Symbol", 10f, FontStyle.Regular);
+            _tabFont = new Font(family, 9.5f, FontStyle.Bold);
+            _searchFont = new Font(family, 9.25f, FontStyle.Regular);
+            _textFont = new Font(family, 9.5f, FontStyle.Regular);
+            _metaFont = new Font(family, 7.75f, FontStyle.Regular);
+            _badgeFont = new Font(family, 8f, FontStyle.Bold);
+            _footerFont = new Font(family, 7.75f, FontStyle.Regular);
+            if (_searchBox != null) _searchBox.Font = _searchFont;
+        }
+
+        private static string PickUiFont()
+        {
+            try
+            {
+                using (var fc = new InstalledFontCollection())
+                {
+                    foreach (var f in fc.Families)
+                    {
+                        if (string.Equals(f.Name, "Segoe UI Variable Text", StringComparison.OrdinalIgnoreCase))
+                            return "Segoe UI Variable Text";
+                    }
+                }
+            }
+            catch { }
+            return "Segoe UI";
+        }
+
+        private void DisposeFonts()
+        {
+            if (_titleFont != null) _titleFont.Dispose();
+            if (_pillFont != null) _pillFont.Dispose();
+            if (_iconFont != null) _iconFont.Dispose();
+            if (_tabFont != null) _tabFont.Dispose();
+            if (_searchFont != null) _searchFont.Dispose();
+            if (_textFont != null) _textFont.Dispose();
+            if (_metaFont != null) _metaFont.Dispose();
+            if (_badgeFont != null) _badgeFont.Dispose();
+            if (_footerFont != null) _footerFont.Dispose();
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            ApplyDwmStyle();
-            ApplyDpiLayout();
+            ApplyThemeAndDpi();
         }
 
-        private void ApplyDwmStyle()
+        public void RefreshThemeIfChanged()
         {
+            var fresh = FluentTheme.ReadSystemTheme();
+            if (fresh.IsDark != _theme.IsDark)
+            {
+                _theme = fresh;
+                ApplyThemeChrome();
+                Invalidate();
+            }
+        }
+
+        public void ApplyThemeAndDpi()
+        {
+            uint dpi = IsHandleCreated ? Native.GetWindowDpi(Handle) : 96u;
+            _scale = Math.Max(1f, dpi / 96f);
+            _theme = FluentTheme.ReadSystemTheme();
+            InitFonts();
+
+            int w = S(364);
+            int h = S(492);
+            var scr = Screen.FromPoint(Cursor.Position).WorkingArea;
+            if (h > scr.Height - S(36)) h = Math.Max(S(320), scr.Height - S(36));
+            Size = new DrawingSize(w, h);
+
+            ComputeChromeRects();
+            ApplyThemeChrome();
+            RebuildLayout();
+            Invalidate();
+        }
+
+        private void ApplyThemeChrome()
+        {
+            BackColor = _theme.Surface;
+            _searchBox.BackColor = _theme.SearchBg;
+            _searchBox.ForeColor = _theme.TextPrimary;
+            if (!IsHandleCreated) return;
             try
             {
                 int pref = 2; // DWMWCP_ROUND
                 Native.DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
-                int dark = 1;
+                int dark = _theme.IsDark ? 1 : 0;
                 Native.DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+                int borderColor = (_theme.OuterBorder.B << 16) | (_theme.OuterBorder.G << 8) | _theme.OuterBorder.R;
+                Native.DwmSetWindowAttribute(Handle, 34, ref borderColor, sizeof(int));
             }
             catch { }
         }
 
-        public void ApplyDpiLayout()
+        private void ComputeChromeRects()
         {
-            uint dpi = IsHandleCreated ? Native.GetWindowDpi(Handle) : 96u;
-            _scale = Math.Max(1f, dpi / 96f);
-            if (_font != null) _font.Dispose();
-            _font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Bold);
-            Size = new DrawingSize((int)Math.Round(78 * _scale), (int)Math.Round(36 * _scale));
+            _headerH = S(44);
+            _tabBarH = S(38);
+            _searchBarH = S(40);
+            _footerH = S(28);
+
+            int btnSize = S(28);
+            int btnGap = S(4);
+            int rightX = Width - S(10);
+            int btnY = (_headerH - btnSize) / 2;
+
+            _rcCloseBtn = new Rectangle(rightX - btnSize, btnY, btnSize, btnSize);
+            rightX = _rcCloseBtn.Left - btnGap;
+            _rcRefreshBtn = new Rectangle(rightX - btnSize, btnY, btnSize, btnSize);
+            rightX = _rcRefreshBtn.Left - btnGap;
+            _rcKeepBtn = new Rectangle(rightX - btnSize, btnY, btnSize, btnSize);
+            rightX = _rcKeepBtn.Left - btnGap;
+            _rcModeBtn = new Rectangle(rightX - btnSize, btnY, btnSize, btnSize);
+
+            int tabPad = S(12);
+            int halfW = (Width - tabPad * 2) / 2;
+            _rcTabPinned = new Rectangle(tabPad, _headerH, halfW, _tabBarH);
+            _rcTabRecent = new Rectangle(_rcTabPinned.Right, _headerH, Width - tabPad - _rcTabPinned.Right, _tabBarH);
+
+            int sy = _headerH + _tabBarH + S(6);
+            int sh = S(28);
+            _rcSearchBox = new Rectangle(S(12), sy, Width - S(24), sh);
+            _rcSearchClear = new Rectangle(_rcSearchBox.Right - S(24), sy, S(24), sh);
+
+            int tbX = _rcSearchBox.Left + S(28);
+            int tbW = Math.Max(S(60), _rcSearchBox.Width - S(56));
+            int tbH = Math.Max(S(16), _searchFont.Height);
+            _searchBox.Location = new DrawingPoint(tbX, sy + (sh - tbH) / 2);
+            _searchBox.Size = new DrawingSize(tbW, tbH);
+
+            _viewportTop = _headerH + _tabBarH + _searchBarH;
+            _viewportBottom = Height - _footerH - S(2);
+        }
+
+        public void SetItems(List<ClipEntry> pinned, List<ClipEntry> recent)
+        {
+            int prevScroll = _scrollOffset;
+            _pinnedItems = pinned ?? new List<ClipEntry>();
+            _recentItems = recent ?? new List<ClipEntry>();
+            RebuildLayout();
+            _scrollOffset = prevScroll; // Preserve user's scroll position across background refreshes!
+            ClampScroll();
+            if (_selectedIndex >= _layouts.Count) _selectedIndex = _layouts.Count - 1;
             Invalidate();
         }
 
-        public void SetCount(int count)
+        public void SetTab(PanelTab tab)
         {
-            _count = count;
+            if (_activeTab == tab) return;
+            _activeTab = tab;
+            _scrollOffset = 0;
+            _hoverIndex = -1;
+            _selectedIndex = -1;
+            RebuildLayout();
             Invalidate();
         }
 
-        public void SetExpanded(bool expanded)
+        public void ToggleTab()
         {
-            _expanded = expanded;
+            SetTab(_activeTab == PanelTab.Pinned ? PanelTab.Recent : PanelTab.Pinned);
+        }
+
+        public void SetSearchQueryForTest(string query)
+        {
+            _searchQuery = query ?? "";
+            _searchBox.Text = _searchQuery;
+            _searchBox.Visible = !string.IsNullOrEmpty(_searchQuery);
+            _scrollOffset = 0;
+            _selectedIndex = -1;
+            RebuildLayout();
             Invalidate();
+        }
+
+        public void ClearSearchAndBlur()
+        {
+            _searchQuery = "";
+            _searchBox.Text = "";
+            _searchBox.Visible = false;
+            _searchFocused = false;
+            RebuildLayout();
+            Invalidate();
+        }
+
+        public void FocusSearch()
+        {
+            _allowActivateOnce = true;
+            _searchBox.Visible = true;
+            Native.SetForegroundWindow(Handle);
+            _searchBox.Focus();
+            _searchBox.SelectionStart = _searchBox.Text.Length;
+            _searchFocused = true;
+            _allowActivateOnce = false;
+            Invalidate();
+        }
+
+        public void BlurSearch()
+        {
+            if (!_searchFocused) return;
+            _searchFocused = false;
+            if (string.IsNullOrEmpty(_searchBox.Text)) _searchBox.Visible = false;
+            ActiveControl = null;
+            Invalidate();
+        }
+
+        public void UpdateSettingsVisuals()
+        {
+            Invalidate();
+        }
+
+        public void ShowToast(string text, bool isError)
+        {
+            _toastText = text ?? "";
+            _toastIsError = isError;
+            _toastTimer.Stop();
+            _toastTimer.Start();
+            Invalidate();
+        }
+
+        public void ResetForShow()
+        {
+            _hoverIndex = -1;
+            _hoverControl = "";
+            _selectedIndex = -1;
+            _draggingThumb = false;
+            _draggingWindow = false;
         }
 
         public void ShowNoActivateAt(int x, int y)
@@ -1070,235 +2120,176 @@ namespace ClipboardPinsPanel
             Invalidate();
         }
 
+        public void RaiseTopMost()
+        {
+            if (!Visible) return;
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        }
+
         public void HideFast()
         {
+            _draggingThumb = false;
+            _draggingWindow = false;
+            _hoverIndex = -1;
+            _hoverControl = "";
+            _searchFocused = false;
+            if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Close();
             Native.ShowWindow(Handle, Native.SW_HIDE);
             Visible = false;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        public bool IsPreviewWindow(IntPtr hwnd)
         {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
-            Color bg = _expanded ? Color.FromArgb(255, 37, 99, 235)
-                     : _hover    ? Color.FromArgb(255, 52, 54, 64)
-                                 : Color.FromArgb(255, 32, 32, 38);
-            Color border = _expanded ? Color.FromArgb(255, 96, 165, 250)
-                                     : Color.FromArgb(255, 78, 82, 96);
-
-            using (var br = new SolidBrush(bg))
-                g.FillRectangle(br, ClientRectangle);
-            using (var pen = new Pen(border, Math.Max(1f, _scale)))
-                g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-
-            string text = "📌 " + _count;
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            using (var fg = new SolidBrush(Color.White))
-                g.DrawString(text, _font, fg, new RectangleF(0, 0, Width, Height), sf);
+            return _previewForm != null && !_previewForm.IsDisposed && _previewForm.Handle == hwnd;
         }
 
-        protected override void WndProc(ref Message m)
+        public bool IsPointInPreview(DrawingPoint screenPt)
         {
-            if (m.Msg == WM_WINV_SIGNAL)
+            return _previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible && _previewForm.Bounds.Contains(screenPt);
+        }
+
+        public void OpenFullPreview(ClipEntry entry, Action<bool> onAction)
+        {
+            if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Close();
+
+            var f = new Form
             {
-                var h = WinVSignal;
-                if (h != null) h();
-                return;
-            }
-            if (m.Msg == WM_HIDE_SIGNAL)
+                Text = "Xem toàn bộ mục " + (entry.IsPinned ? "đã ghim" : "gần đây"),
+                StartPosition = FormStartPosition.Manual,
+                FormBorderStyle = FormBorderStyle.SizableToolWindow,
+                TopMost = true,
+                BackColor = _theme.Surface,
+                ForeColor = _theme.TextPrimary,
+                AutoScaleMode = AutoScaleMode.Dpi,
+                Size = new DrawingSize(S(460), S(380))
+            };
+            var scr = Screen.FromRectangle(Bounds).WorkingArea;
+            int px = Left - f.Width - S(8);
+            if (px < scr.Left) px = Right + S(8);
+            if (px + f.Width > scr.Right) px = Math.Max(scr.Left, scr.Right - f.Width - S(16));
+            int py = Math.Max(scr.Top + S(16), Math.Min(Top, scr.Bottom - f.Height - S(16)));
+            f.Location = new DrawingPoint(px, py);
+
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1, Padding = new Padding(S(10)) };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            if (entry.KindTag == "IMG" && entry.Thumbnail != null)
             {
-                var h = HideSignal;
-                if (h != null) h();
-                return;
+                var pic = new PictureBox
+                {
+                    Dock = DockStyle.Fill,
+                    SizeMode = PictureBoxSizeMode.Zoom,
+                    Image = entry.Thumbnail,
+                    BackColor = _theme.Card
+                };
+                layout.Controls.Add(pic, 0, 0);
             }
-            if (m.Msg == Native.WM_MOUSEACTIVATE)
+            else
             {
-                m.Result = new IntPtr(Native.MA_NOACTIVATE);
-                return;
+                var tb = new TextBox
+                {
+                    Dock = DockStyle.Fill,
+                    Multiline = true,
+                    ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    WordWrap = true,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    BackColor = _theme.Card,
+                    ForeColor = _theme.TextPrimary,
+                    Font = _textFont,
+                    Text = entry.FullText ?? entry.Preview
+                };
+                layout.Controls.Add(tb, 0, 0);
             }
-            base.WndProc(ref m);
-        }
-    }
 
-    sealed class PinDrawerForm : Form
-    {
-        public const int WM_WHEEL_SCROLL = 0x8000 + 102;
-        public event Action<int> WheelScrollSignal;
-
-        private readonly Action<PinEntry> _onPinClicked;
-        private readonly Action _onCloseRequested;
-
-        private List<PinEntry> _pins = new List<PinEntry>();
-        private List<CardLayout> _layouts = new List<CardLayout>();
-        private float _scale = 1f;
-        private int _headerH;
-        private int _totalContentH;
-        private int _scrollOffset;
-        private int _hoverIndex = -1;
-        private bool _draggingThumb;
-        private int _dragStartY;
-        private int _dragStartScroll;
-
-        private Font _titleFont;
-        private Font _countFont;
-        private Font _textFont;
-        private Font _metaFont;
-        private Font _badgeFont;
-
-        private readonly Color _bg = Color.FromArgb(255, 28, 28, 32);
-        private readonly Color _card = Color.FromArgb(255, 42, 42, 48);
-        private readonly Color _cardHover = Color.FromArgb(255, 58, 63, 76);
-        private readonly Color _accent = Color.FromArgb(255, 96, 165, 250);
-        private readonly Color _border = Color.FromArgb(255, 72, 74, 86);
-        private readonly Color _muted = Color.FromArgb(255, 148, 154, 170);
-
-        struct CardLayout
-        {
-            public Rectangle Rect;
-            public PinEntry Entry;
-        }
-
-        public int ScrollOffset { get { return _scrollOffset; } }
-        public int MaxScroll
-        {
-            get
+            var bar = new FlowLayoutPanel
             {
-                int viewH = Math.Max(1, Height - _headerH - S(8));
-                return Math.Max(0, _totalContentH - viewH);
-            }
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft,
+                AutoSize = true,
+                Padding = new Padding(0, S(8), 0, 0)
+            };
+            var btnPaste = new Button { Text = "Dán ngay", AutoSize = true, BackColor = _theme.Accent, ForeColor = _theme.IsDark ? Color.Black : Color.White, FlatStyle = FlatStyle.Flat };
+            btnPaste.FlatAppearance.BorderSize = 0;
+            btnPaste.Click += (s, e) => { f.Close(); onAction(false); };
+            var btnCopy = new Button { Text = "Chỉ copy", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.TextPrimary, FlatStyle = FlatStyle.Flat };
+            btnCopy.FlatAppearance.BorderColor = _theme.CardBorder;
+            btnCopy.Click += (s, e) => { onAction(true); f.Close(); };
+            var btnClose = new Button { Text = "Đóng", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.TextMuted, FlatStyle = FlatStyle.Flat };
+            btnClose.FlatAppearance.BorderColor = _theme.CardBorder;
+            btnClose.Click += (s, e) => f.Close();
+            bar.Controls.Add(btnPaste);
+            bar.Controls.Add(btnCopy);
+            bar.Controls.Add(btnClose);
+            layout.Controls.Add(bar, 0, 1);
+
+            f.Controls.Add(layout);
+            f.KeyPreview = true;
+            f.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) f.Close(); };
+            _previewForm = f;
+            f.Show(this);
         }
 
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
+        private List<ClipEntry> GetFilteredSource()
         {
-            get
-            {
-                var cp = base.CreateParams;
-                cp.ExStyle |= Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST;
-                return cp;
-            }
-        }
-
-        public PinDrawerForm(Action<PinEntry> onPinClicked, Action onCloseRequested)
-        {
-            _onPinClicked = onPinClicked;
-            _onCloseRequested = onCloseRequested;
-
-            AutoScaleMode = AutoScaleMode.None;
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            TopMost = true;
-            DoubleBuffered = true;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            BackColor = _bg;
-            ForeColor = Color.WhiteSmoke;
-
-            InitFonts();
-
-            MouseMove += OnCanvasMouseMove;
-            MouseLeave += (s, e) => { if (!_draggingThumb && _hoverIndex != -1) { _hoverIndex = -1; Invalidate(); } };
-            MouseDown += OnCanvasMouseDown;
-            MouseUp += (s, e) => { _draggingThumb = false; };
-        }
-
-        private void InitFonts()
-        {
-            DisposeFonts();
-            _titleFont = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold);
-            _countFont = new Font("Segoe UI", 9f, FontStyle.Bold);
-            _textFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-            _metaFont = new Font("Segoe UI", 8f, FontStyle.Regular);
-            _badgeFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-        }
-
-        private void DisposeFonts()
-        {
-            if (_titleFont != null) _titleFont.Dispose();
-            if (_countFont != null) _countFont.Dispose();
-            if (_textFont != null) _textFont.Dispose();
-            if (_metaFont != null) _metaFont.Dispose();
-            if (_badgeFont != null) _badgeFont.Dispose();
-        }
-
-        private int S(double dip) { return (int)Math.Round(dip * _scale); }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            ApplyDwmStyle();
-            ApplyDpiLayout();
-        }
-
-        private void ApplyDwmStyle()
-        {
-            try
-            {
-                int pref = 2; // DWMWCP_ROUND
-                Native.DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
-                int dark = 1;
-                Native.DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
-            }
-            catch { }
-        }
-
-        public void ApplyDpiLayout()
-        {
-            uint dpi = IsHandleCreated ? Native.GetWindowDpi(Handle) : 96u;
-            _scale = Math.Max(1f, dpi / 96f);
-            InitFonts();
-            _headerH = S(40);
-            int w = S(320);
-            int h = S(420);
-            var scr = Screen.FromPoint(Cursor.Position).WorkingArea;
-            if (h > scr.Height - S(80)) h = Math.Max(S(240), scr.Height - S(80));
-            Size = new DrawingSize(w, h);
-            RebuildLayout();
-            Invalidate();
-        }
-
-        public void SetPins(List<PinEntry> pins)
-        {
-            _pins = pins ?? new List<PinEntry>();
-            _scrollOffset = 0;
-            RebuildLayout();
-            Invalidate();
+            var src = (_activeTab == PanelTab.Pinned) ? _pinnedItems : _recentItems;
+            if (string.IsNullOrWhiteSpace(_searchQuery)) return src;
+            string q = _searchQuery.Trim().ToLowerInvariant();
+            return src.Where(e =>
+                (e.SearchText != null && e.SearchText.IndexOf(q, StringComparison.Ordinal) >= 0) ||
+                (e.Preview != null && e.Preview.ToLowerInvariant().IndexOf(q, StringComparison.Ordinal) >= 0)
+            ).ToList();
         }
 
         private void RebuildLayout()
         {
-            var list = new List<CardLayout>(_pins.Count);
-            int padX = S(10);
+            var items = GetFilteredSource();
+            var list = new List<CardLayout>(items.Count);
+
+            int padX = S(12);
             int sbReserve = S(10);
             int cardW = Math.Max(S(180), Width - padX * 2 - sbReserve);
-            int innerPadX = S(10);
-            int innerPadY = S(8);
-            int badgeW = S(26);
-            int textW = Math.Max(S(100), cardW - innerPadX * 2 - badgeW);
-            int y = S(4);
+            int innerPadX = S(12);
+            int innerPadY = S(9);
+            int leftStripAndBadge = S(28);
+            int textW = Math.Max(S(100), cardW - innerPadX * 2 - leftStripAndBadge);
+            int y = S(6);
 
             using (var g = CreateGraphics())
             {
                 g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                int maxTextH = (int)Math.Ceiling(_textFont.GetHeight(g) * 2.2);
-                int metaH = (int)Math.Ceiling(_metaFont.GetHeight(g));
+                int maxTextH = (int)Math.Ceiling(_textFont.GetHeight(g) * 3.15);
+                int metaH = (int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4);
 
-                foreach (var p in _pins)
+                foreach (var entry in items)
                 {
-                    var measured = TextRenderer.MeasureText(g, p.Preview, _textFont,
-                        new DrawingSize(textW, maxTextH),
-                        TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                    int th = Math.Min(maxTextH, Math.Max((int)_textFont.GetHeight(g), measured.Height));
-                    int cardH = innerPadY * 2 + th + S(4) + metaH;
+                    int bodyH;
+                    if (entry.KindTag == "IMG" && entry.Thumbnail != null)
+                    {
+                        int maxImgH = S(92);
+                        int maxImgW = textW;
+                        double ratio = Math.Min((double)maxImgW / Math.Max(1, entry.Thumbnail.Width),
+                                                (double)maxImgH / Math.Max(1, entry.Thumbnail.Height));
+                        if (ratio > 1.0) ratio = 1.0;
+                        bodyH = Math.Max(S(48), (int)Math.Round(entry.Thumbnail.Height * ratio));
+                    }
+                    else
+                    {
+                        var measured = TextRenderer.MeasureText(g, entry.Preview, _textFont,
+                            new DrawingSize(textW, maxTextH),
+                            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                        bodyH = Math.Min(maxTextH, Math.Max((int)Math.Ceiling(_textFont.GetHeight(g)), measured.Height));
+                    }
+
+                    int cardH = innerPadY * 2 + bodyH + S(6) + metaH;
                     list.Add(new CardLayout
                     {
                         Rect = new Rectangle(padX, y, cardW, cardH),
-                        Entry = p
+                        Entry = entry
                     });
-                    y += cardH + S(6);
+                    y += cardH + S(7);
                 }
             }
 
@@ -1309,8 +2300,8 @@ namespace ClipboardPinsPanel
 
         public void ScrollByDelta(int wheelDelta)
         {
-            int step = Math.Max(S(24), (int)Math.Round(S(56) * (Math.Abs(wheelDelta) / 120.0)));
-            int dir = wheelDelta > 0 ? -1 : 1; // wheel up -> smaller offset
+            int step = Math.Max(S(28), (int)Math.Round(S(64) * (Math.Abs(wheelDelta) / 120.0)));
+            int dir = wheelDelta > 0 ? -1 : 1;
             _scrollOffset += dir * step;
             ClampScroll();
             UpdateHoverFromCursor();
@@ -1324,34 +2315,74 @@ namespace ClipboardPinsPanel
             if (_scrollOffset > max) _scrollOffset = max;
         }
 
+        public void MoveSelection(int delta)
+        {
+            if (_layouts.Count == 0) return;
+            if (_selectedIndex < 0) _selectedIndex = (delta > 0) ? 0 : _layouts.Count - 1;
+            else _selectedIndex = Math.Max(0, Math.Min(_layouts.Count - 1, _selectedIndex + delta));
+
+            EnsureSelectedVisible();
+            Invalidate();
+        }
+
+        private void EnsureSelectedVisible()
+        {
+            if (_selectedIndex < 0 || _selectedIndex >= _layouts.Count) return;
+            var r = _layouts[_selectedIndex].Rect;
+            int viewH = Math.Max(1, _viewportBottom - _viewportTop);
+            if (r.Top < _scrollOffset) _scrollOffset = Math.Max(0, r.Top - S(4));
+            else if (r.Bottom > _scrollOffset + viewH) _scrollOffset = r.Bottom - viewH + S(6);
+            ClampScroll();
+        }
+
+        public void ActivateSelected()
+        {
+            int idx = _selectedIndex >= 0 ? _selectedIndex : (_layouts.Count > 0 ? 0 : -1);
+            ActivateIndex(idx);
+        }
+
+        public void ActivateIndex(int idx)
+        {
+            if (idx >= 0 && idx < _layouts.Count)
+            {
+                _onItemAction(_layouts[idx].Entry, false);
+            }
+        }
+
         private Rectangle GetScrollbarThumbRect()
         {
             int max = MaxScroll;
             if (max <= 0) return Rectangle.Empty;
-            int trackTop = _headerH + S(4);
-            int trackH = Math.Max(S(40), Height - trackTop - S(8));
-            int viewH = Math.Max(1, Height - _headerH - S(8));
-            int thumbH = Math.Max(S(28), (int)Math.Round((double)trackH * viewH / _totalContentH));
+            int trackTop = _viewportTop + S(4);
+            int viewH = Math.Max(1, _viewportBottom - _viewportTop);
+            int trackH = Math.Max(S(36), viewH - S(8));
+            int thumbH = Math.Max(S(28), (int)Math.Round((double)trackH * viewH / Math.Max(1, _totalContentH)));
             int thumbY = trackTop + (int)Math.Round((double)(trackH - thumbH) * _scrollOffset / max);
-            int thumbW = S(4);
-            return new Rectangle(Width - S(8), thumbY, thumbW, thumbH);
+            int thumbW = _hoverThumb || _draggingThumb ? S(6) : S(4);
+            return new Rectangle(Width - S(5) - thumbW, thumbY, thumbW, thumbH);
+        }
+
+        private void GetCardActionRects(Rectangle drawnCard, out Rectangle copyRc, out Rectangle moreRc)
+        {
+            int btnW = S(44);
+            int btnH = S(19);
+            int moreW = S(24);
+            int y = drawnCard.Bottom - S(7) - btnH;
+            moreRc = new Rectangle(drawnCard.Right - S(8) - moreW, y, moreW, btnH);
+            copyRc = new Rectangle(moreRc.Left - S(4) - btnW, y, btnW, btnH);
         }
 
         private void UpdateHoverFromCursor()
         {
+            if (!IsHandleCreated || !Visible) return;
             var pt = PointToClient(Cursor.Position);
-            int idx = HitTestCard(pt);
-            if (idx != _hoverIndex)
-            {
-                _hoverIndex = idx;
-                Cursor = (idx >= 0) ? Cursors.Hand : Cursors.Default;
-            }
+            HitTestHover(pt);
         }
 
         private int HitTestCard(DrawingPoint pt)
         {
-            if (pt.Y < _headerH) return -1;
-            int cy = pt.Y - _headerH + _scrollOffset;
+            if (pt.Y < _viewportTop || pt.Y > _viewportBottom) return -1;
+            int cy = pt.Y - _viewportTop + _scrollOffset;
             for (int i = 0; i < _layouts.Count; i++)
             {
                 var r = _layouts[i].Rect;
@@ -1361,163 +2392,562 @@ namespace ClipboardPinsPanel
             return -1;
         }
 
+        private void HitTestHover(DrawingPoint pt)
+        {
+            string ctrl = "";
+            int idx = -1;
+            bool thumbHover = false;
+
+            if (_rcCloseBtn.Contains(pt)) ctrl = "close";
+            else if (_rcRefreshBtn.Contains(pt)) ctrl = "refresh";
+            else if (_rcKeepBtn.Contains(pt)) ctrl = "keep";
+            else if (_rcModeBtn.Contains(pt)) ctrl = "mode";
+            else if (_rcTabPinned.Contains(pt)) ctrl = "tab_pin";
+            else if (_rcTabRecent.Contains(pt)) ctrl = "tab_recent";
+            else if (!string.IsNullOrEmpty(_searchQuery) && _rcSearchClear.Contains(pt)) ctrl = "search_clear";
+            else if (_rcSearchBox.Contains(pt)) ctrl = "search_box";
+            else
+            {
+                var thumb = GetScrollbarThumbRect();
+                if (!thumb.IsEmpty && pt.X >= Width - S(14) && pt.Y >= _viewportTop && pt.Y <= _viewportBottom)
+                {
+                    thumbHover = true;
+                }
+                else
+                {
+                    idx = HitTestCard(pt);
+                    if (idx >= 0)
+                    {
+                        var r = _layouts[idx].Rect;
+                        var drawn = new Rectangle(r.Left, _viewportTop + r.Top - _scrollOffset, r.Width, r.Height);
+                        Rectangle copyRc, moreRc;
+                        GetCardActionRects(drawn, out copyRc, out moreRc);
+                        if (copyRc.Contains(pt)) ctrl = "card_copy_" + idx;
+                        else if (moreRc.Contains(pt)) ctrl = "card_more_" + idx;
+                    }
+                }
+            }
+
+            if (ctrl != _hoverControl || idx != _hoverIndex || thumbHover != _hoverThumb)
+            {
+                _hoverControl = ctrl;
+                _hoverIndex = idx;
+                _hoverThumb = thumbHover;
+                if (ctrl == "search_box") Cursor = Cursors.IBeam;
+                else if (ctrl.Length > 0 || idx >= 0) Cursor = Cursors.Hand;
+                else Cursor = Cursors.Default;
+                UpdateToolTip(ctrl);
+                Invalidate();
+            }
+        }
+
+        private void UpdateToolTip(string ctrl)
+        {
+            if (ctrl == _lastTipKey) return;
+            _lastTipKey = ctrl;
+            string tip = "";
+            if (ctrl == "mode") tip = "Chuyển chế độ: Win+V → P / Song song";
+            else if (ctrl == "keep") tip = _settings.KeepOpen ? "Đang giữ mở sau khi dán (bấm để tắt)" : "Tự ẩn sau khi dán (bấm để giữ mở)";
+            else if (ctrl == "refresh") tip = "Làm mới danh sách Clipboard";
+            else if (ctrl == "close") tip = "Đóng (Esc)";
+            else if (ctrl == "search_clear") tip = "Xóa tìm kiếm";
+            if (tip.Length == 0) _toolTip.SetToolTip(this, null);
+            else _toolTip.SetToolTip(this, tip);
+        }
+
         private void OnCanvasMouseMove(object sender, MouseEventArgs e)
         {
+            if (_draggingWindow)
+            {
+                var screen = Cursor.Position;
+                Location = new DrawingPoint(screen.X - _dragWinOffset.X, screen.Y - _dragWinOffset.Y);
+                return;
+            }
             if (_draggingThumb)
             {
                 int max = MaxScroll;
                 if (max > 0)
                 {
-                    int trackH = Math.Max(S(40), Height - _headerH - S(12));
-                    int dy = e.Y - _dragStartY;
-                    _scrollOffset = _dragStartScroll + (int)Math.Round((double)dy * max / Math.Max(1, trackH - S(28)));
+                    int viewH = Math.Max(1, _viewportBottom - _viewportTop);
+                    int trackH = Math.Max(S(36), viewH - S(8));
+                    int thumbH = Math.Max(S(28), (int)Math.Round((double)trackH * viewH / Math.Max(1, _totalContentH)));
+                    int dy = e.Y - _dragThumbStartY;
+                    _scrollOffset = _dragThumbStartScroll + (int)Math.Round((double)dy * max / Math.Max(1, trackH - thumbH));
                     ClampScroll();
                     Invalidate();
                 }
                 return;
             }
+            HitTestHover(e.Location);
+        }
 
-            int idx = HitTestCard(e.Location);
-            if (idx != _hoverIndex)
+        private void OnCanvasMouseLeave(object sender, EventArgs e)
+        {
+            if (!_draggingThumb && !_draggingWindow && (_hoverIndex != -1 || _hoverControl.Length > 0 || _hoverThumb))
             {
-                _hoverIndex = idx;
-                Cursor = (idx >= 0) ? Cursors.Hand : Cursors.Default;
+                _hoverIndex = -1;
+                _hoverControl = "";
+                _hoverThumb = false;
                 Invalidate();
             }
         }
 
         private void OnCanvasMouseDown(object sender, MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left) return;
-
-            var thumb = GetScrollbarThumbRect();
-            if (!thumb.IsEmpty)
+            if (e.Button == MouseButtons.Right)
             {
-                var hitTrack = new Rectangle(Width - S(14), _headerH, S(14), Height - _headerH);
-                if (hitTrack.Contains(e.Location))
+                int rIdx = HitTestCard(e.Location);
+                if (rIdx >= 0 && rIdx < _layouts.Count)
                 {
-                    _draggingThumb = true;
-                    _dragStartY = e.Y;
-                    _dragStartScroll = _scrollOffset;
-                    return;
+                    _menuEntry = _layouts[rIdx].Entry;
+                    _cardMenu.Show(this, e.Location);
                 }
+                else if (e.Y < _headerH)
+                {
+                    _onResetPos();
+                }
+                return;
             }
 
+            if (e.Button != MouseButtons.Left) return;
+
+            if (_rcCloseBtn.Contains(e.Location)) { _onClose(); return; }
+            if (_rcRefreshBtn.Contains(e.Location)) { _onRefresh(); return; }
+            if (_rcKeepBtn.Contains(e.Location)) { _onToggleKeepOpen(); return; }
+            if (_rcModeBtn.Contains(e.Location)) { _onToggleMode(); return; }
+            if (_rcTabPinned.Contains(e.Location)) { SetTab(PanelTab.Pinned); return; }
+            if (_rcTabRecent.Contains(e.Location)) { SetTab(PanelTab.Recent); return; }
+
+            if (!string.IsNullOrEmpty(_searchQuery) && _rcSearchClear.Contains(e.Location))
+            {
+                ClearSearchAndBlur();
+                return;
+            }
+            if (_rcSearchBox.Contains(e.Location))
+            {
+                FocusSearch();
+                return;
+            }
+
+            // Clicking outside search blurs search cleanly
+            if (_searchFocused) BlurSearch();
+
+            // Drag header to reposition window
+            if (e.Y < _headerH)
+            {
+                _draggingWindow = true;
+                var screen = Cursor.Position;
+                _dragWinOffset = new DrawingPoint(screen.X - Left, screen.Y - Top);
+                return;
+            }
+
+            // Scrollbar thumb/track
+            var thumb = GetScrollbarThumbRect();
+            if (!thumb.IsEmpty && e.X >= Width - S(14) && e.Y >= _viewportTop && e.Y <= _viewportBottom)
+            {
+                if (e.Y >= thumb.Top && e.Y <= thumb.Bottom)
+                {
+                    _draggingThumb = true;
+                    _dragThumbStartY = e.Y;
+                    _dragThumbStartScroll = _scrollOffset;
+                }
+                else
+                {
+                    int viewH = Math.Max(1, _viewportBottom - _viewportTop);
+                    double ratio = Math.Max(0, Math.Min(1, (double)(e.Y - _viewportTop) / viewH));
+                    _scrollOffset = (int)Math.Round(ratio * MaxScroll);
+                    ClampScroll();
+                    Invalidate();
+                }
+                return;
+            }
+
+            // Card buttons / card click
             int idx = HitTestCard(e.Location);
             if (idx >= 0 && idx < _layouts.Count)
             {
-                _onPinClicked(_layouts[idx].Entry);
+                var r = _layouts[idx].Rect;
+                var drawn = new Rectangle(r.Left, _viewportTop + r.Top - _scrollOffset, r.Width, r.Height);
+                Rectangle copyRc, moreRc;
+                GetCardActionRects(drawn, out copyRc, out moreRc);
+                if (copyRc.Contains(e.Location))
+                {
+                    _onItemAction(_layouts[idx].Entry, true);
+                    return;
+                }
+                if (moreRc.Contains(e.Location))
+                {
+                    var h = RequestPreviewSignal;
+                    if (h != null) h(_layouts[idx].Entry);
+                    return;
+                }
+                _onItemAction(_layouts[idx].Entry, false);
             }
         }
 
-        public void ShowNoActivateAt(int x, int y)
+        private void OnCanvasMouseUp(object sender, MouseEventArgs e)
         {
-            Visible = true;
-            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, x, y, 0, 0,
-                Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
-            Invalidate();
-        }
-
-        public void HideFast()
-        {
+            if (_draggingWindow)
+            {
+                _draggingWindow = false;
+                var h = PositionChanged;
+                if (h != null) h(Left, Top);
+            }
             _draggingThumb = false;
-            _hoverIndex = -1;
-            Native.ShowWindow(Handle, Native.SW_HIDE);
-            Visible = false;
         }
 
+        // --- Rendering ---
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-            // Background
-            g.Clear(_bg);
+            g.Clear(_theme.Surface);
 
-            // Header
-            int padX = S(12);
-            TextRenderer.DrawText(g, "📌 Đã ghim", _titleFont,
-                new Rectangle(padX, 0, Width - S(100), _headerH),
-                Color.White, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, _pins.Count + " mục", _countFont,
-                new Rectangle(Width - S(96), 0, S(84), _headerH),
-                _accent, TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.NoPrefix);
+            // Header bar
+            using (var hbr = new SolidBrush(_theme.HeaderBg))
+                g.FillRectangle(hbr, 0, 0, Width, _headerH);
 
-            // Header divider
-            using (var div = new Pen(Color.FromArgb(255, 50, 52, 62), 1f))
-                g.DrawLine(div, padX, _headerH - 1, Width - padX, _headerH - 1);
+            int padX = S(14);
+            var titleRc = new Rectangle(padX, 0, S(104), _headerH);
+            TextRenderer.DrawText(g, "Clipboard", _titleFont, titleRc, _theme.TextPrimary,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix);
 
-            // Clip cards viewport
-            var clipRect = new Rectangle(0, _headerH, Width, Height - _headerH - S(4));
+            // Small mode badge pill right next to title
+            string badgeText = (_settings.Mode == TriggerMode.WinVThenP) ? "Win+V → P" : "Song song";
+            var badgeSize = TextRenderer.MeasureText(g, badgeText, _pillFont);
+            int pillW = badgeSize.Width + S(10);
+            int pillH = S(18);
+            int pillX = S(108);
+            int pillY = (_headerH - pillH) / 2 + S(1);
+            if (pillX + pillW < _rcModeBtn.Left - S(4))
+            {
+                var pillRc = new Rectangle(pillX, pillY, pillW, pillH);
+                using (var pth = RoundedRect(pillRc, S(9)))
+                using (var pbr = new SolidBrush(_theme.AccentSoft))
+                    g.FillPath(pbr, pth);
+                TextRenderer.DrawText(g, badgeText, _pillFont, pillRc, _theme.Accent,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+
+            // Header buttons (crisp vector icons, zero font-fallback/tofu risk)
+            DrawHeaderButton(g, _rcModeBtn, "mode", _hoverControl == "mode", _settings.Mode == TriggerMode.ParallelWithWinV, false);
+            DrawHeaderButton(g, _rcKeepBtn, "keep", _hoverControl == "keep", _settings.KeepOpen, false);
+            DrawHeaderButton(g, _rcRefreshBtn, "refresh", _hoverControl == "refresh", false, false);
+            DrawHeaderButton(g, _rcCloseBtn, "close", _hoverControl == "close", false, true);
+
+            // Tab bar
+            DrawTab(g, _rcTabPinned, "📌 Đã ghim (" + _pinnedItems.Count + ")", _activeTab == PanelTab.Pinned, _hoverControl == "tab_pin");
+            DrawTab(g, _rcTabRecent, "🕒 Gần đây (" + _recentItems.Count + ")", _activeTab == PanelTab.Recent, _hoverControl == "tab_recent");
+
+            using (var div = new Pen(_theme.Divider, Math.Max(1f, _scale)))
+                g.DrawLine(div, 0, _headerH + _tabBarH - 1, Width, _headerH + _tabBarH - 1);
+
+            // Search box
+            using (var spath = RoundedRect(_rcSearchBox, S(5)))
+            using (var sbr = new SolidBrush(_theme.SearchBg))
+            using (var spen = new Pen(_searchFocused ? _theme.Accent : _theme.SearchBorder, Math.Max(1f, _scale)))
+            {
+                g.FillPath(sbr, spath);
+                g.DrawPath(spen, spath);
+            }
+            if (_searchFocused)
+            {
+                using (var apen = new Pen(_theme.Accent, Math.Max(2f, 2f * _scale)))
+                    g.DrawLine(apen, _rcSearchBox.Left + S(4), _rcSearchBox.Bottom - 1, _rcSearchBox.Right - S(4), _rcSearchBox.Bottom - 1);
+            }
+
+            // Vector magnifying glass icon
+            using (var sp = new Pen(_theme.TextMuted, Math.Max(1.3f, 1.3f * _scale)))
+            {
+                sp.StartCap = LineCap.Round;
+                sp.EndCap = LineCap.Round;
+                int gsz = S(9);
+                int gx = _rcSearchBox.Left + S(10);
+                int gy = _rcSearchBox.Top + (_rcSearchBox.Height - gsz) / 2 - S(1);
+                g.DrawEllipse(sp, gx, gy, gsz, gsz);
+                g.DrawLine(sp, gx + gsz - S(1), gy + gsz - S(1), gx + gsz + S(3), gy + gsz + S(3));
+            }
+
+            if (!_searchBox.Visible && string.IsNullOrEmpty(_searchQuery))
+            {
+                TextRenderer.DrawText(g, "Tìm nhanh... (gõ hoặc /)", _searchFont,
+                    new Rectangle(_rcSearchBox.Left + S(28), _rcSearchBox.Top, _rcSearchBox.Width - S(48), _rcSearchBox.Height),
+                    _theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+            if (!string.IsNullOrEmpty(_searchQuery))
+            {
+                if (_hoverControl == "search_clear")
+                {
+                    using (var cp = RoundedRect(new Rectangle(_rcSearchClear.Left + S(2), _rcSearchClear.Top + S(4), _rcSearchClear.Width - S(4), _rcSearchClear.Height - S(8)), S(4)))
+                    using (var cb = new SolidBrush(_theme.CardHover))
+                        g.FillPath(cb, cp);
+                }
+                TextRenderer.DrawText(g, "✕", _metaFont, _rcSearchClear, _theme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+
+            // Cards viewport
+            var clipRect = new Rectangle(0, _viewportTop, Width, Math.Max(1, _viewportBottom - _viewportTop));
             g.SetClip(clipRect);
 
             if (_layouts.Count == 0)
             {
-                TextRenderer.DrawText(g, "Chưa có mục ghim nào.\nNhấn biểu tượng ghim trong Win + V để thêm.",
-                    _textFont, new Rectangle(padX, _headerH + S(16), Width - padX * 2, S(80)),
-                    _muted, TextFormatFlags.WordBreak | TextFormatFlags.Left);
+                string emptyMsg = !string.IsNullOrWhiteSpace(_searchQuery)
+                    ? "Không tìm thấy mục nào khớp \"" + _searchQuery + "\""
+                    : (_activeTab == PanelTab.Pinned
+                        ? "Chưa có mục ghim nào.\nMở Win + V rồi bấm biểu tượng Ghim để thêm."
+                        : "Không có mục lịch sử gần đây nào.");
+                TextRenderer.DrawText(g, emptyMsg, _textFont,
+                    new Rectangle(S(24), _viewportTop + S(36), Width - S(48), S(100)),
+                    _theme.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
             }
             else
             {
-                int innerPadX = S(10);
-                int innerPadY = S(8);
-                int badgeW = S(26);
-                int radius = S(6);
+                int innerPadX = S(12);
+                int innerPadY = S(9);
+                int badgeW = S(22);
+                int radius = S(8);
 
                 for (int i = 0; i < _layouts.Count; i++)
                 {
                     var lay = _layouts[i];
-                    int drawY = _headerH + lay.Rect.Top - _scrollOffset;
+                    int drawY = _viewportTop + lay.Rect.Top - _scrollOffset;
                     int drawH = lay.Rect.Height;
-                    if (drawY + drawH < _headerH || drawY > Height) continue;
+                    if (drawY + drawH < _viewportTop || drawY > _viewportBottom) continue;
 
                     var r = new Rectangle(lay.Rect.Left, drawY, lay.Rect.Width, drawH);
-                    Color cardBg = (i == _hoverIndex) ? _cardHover : _card;
+                    bool isHover = (i == _hoverIndex);
+                    bool isSel = (i == _selectedIndex);
+                    Color cardBg = isHover ? _theme.CardHover : _theme.Card;
+                    Color borderCol = isSel ? _theme.Accent : (isHover ? _theme.CardBorderHover : _theme.CardBorder);
 
                     using (var path = RoundedRect(r, radius))
                     using (var br = new SolidBrush(cardBg))
+                    using (var pen = new Pen(borderCol, isSel ? Math.Max(1.5f, 1.5f * _scale) : Math.Max(1f, _scale)))
                     {
                         g.FillPath(br, path);
+                        g.DrawPath(pen, path);
                     }
 
-                    // Index badge
-                    TextRenderer.DrawText(g, (i + 1).ToString(), _badgeFont,
-                        new Rectangle(r.Left + innerPadX, r.Top + innerPadY, badgeW, S(22)),
-                        _accent, TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPrefix);
+                    // Subtle Win11 left accent pill for pinned cards
+                    if (lay.Entry.IsPinned)
+                    {
+                        var stripRc = new Rectangle(r.Left + S(4), r.Top + S(10), Math.Max(2, S(3)), Math.Max(S(14), r.Height - S(20)));
+                        using (var sp = RoundedRect(stripRc, S(2)))
+                        using (var sbr = new SolidBrush(isSel || isHover ? _theme.Accent : Color.FromArgb(150, _theme.Accent.R, _theme.Accent.G, _theme.Accent.B)))
+                            g.FillPath(sbr, sp);
+                    }
 
-                    // Preview text
-                    int textX = r.Left + innerPadX + badgeW;
-                    int textW = r.Width - innerPadX * 2 - badgeW;
-                    int metaH = (int)Math.Ceiling(_metaFont.GetHeight(g));
-                    int textH = Math.Max(S(18), r.Height - innerPadY * 2 - metaH - S(4));
-                    TextRenderer.DrawText(g, lay.Entry.Preview, _textFont,
-                        new Rectangle(textX, r.Top + innerPadY, textW, textH),
-                        Color.WhiteSmoke,
-                        TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    // Index badge (1-9 highlighted for quick hotkey paste)
+                    string idxLabel = (i + 1).ToString();
+                    var badgeRc = new Rectangle(r.Left + innerPadX, r.Top + innerPadY, S(18), S(18));
+                    if (i < 9)
+                    {
+                        using (var bp = RoundedRect(badgeRc, S(4)))
+                        using (var bbr = new SolidBrush(isHover || isSel ? _theme.AccentSoft : _theme.ChipBg))
+                            g.FillPath(bbr, bp);
+                    }
+                    TextRenderer.DrawText(g, idxLabel, _badgeFont, badgeRc,
+                        i < 9 ? _theme.Accent : _theme.TextMuted,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                    // Meta line
-                    string meta = lay.Entry.KindTag + " · " + lay.Entry.Timestamp.ToLocalTime().ToString("dd/MM HH:mm");
-                    TextRenderer.DrawText(g, meta, _metaFont,
-                        new Rectangle(textX, r.Bottom - innerPadY - metaH, textW, metaH),
-                        _muted, TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.NoPrefix);
+                    // Content area
+                    int textX = r.Left + innerPadX + S(28);
+                    int textW = r.Width - innerPadX * 2 - S(28);
+                    int metaH = (int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4);
+                    int bodyMaxH = Math.Max(S(18), r.Height - innerPadY * 2 - metaH - S(4));
+
+                    if (lay.Entry.KindTag == "IMG" && lay.Entry.Thumbnail != null)
+                    {
+                        double ratio = Math.Min((double)textW / Math.Max(1, lay.Entry.Thumbnail.Width),
+                                                (double)bodyMaxH / Math.Max(1, lay.Entry.Thumbnail.Height));
+                        if (ratio > 1.0) ratio = 1.0;
+                        int iw = Math.Max(S(24), (int)Math.Round(lay.Entry.Thumbnail.Width * ratio));
+                        int ih = Math.Max(S(24), (int)Math.Round(lay.Entry.Thumbnail.Height * ratio));
+                        var imgRc = new Rectangle(textX, r.Top + innerPadY, iw, ih);
+                        g.DrawImage(lay.Entry.Thumbnail, imgRc);
+                        using (var ipen = new Pen(_theme.CardBorder, 1f))
+                            g.DrawRectangle(ipen, imgRc);
+                    }
+                    else
+                    {
+                        TextRenderer.DrawText(g, lay.Entry.Preview, _textFont,
+                            new Rectangle(textX, r.Top + innerPadY, textW, bodyMaxH),
+                            _theme.TextPrimary,
+                            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    }
+
+                    // Bottom meta row
+                    int metaY = r.Bottom - innerPadY - metaH + S(2);
+                    var tagSize = TextRenderer.MeasureText(g, lay.Entry.KindTag, _pillFont);
+                    int tagW = tagSize.Width + S(8);
+                    var tagRc = new Rectangle(textX, metaY, tagW, S(16));
+                    using (var tp = RoundedRect(tagRc, S(4)))
+                    using (var tbr = new SolidBrush(_theme.ChipBg))
+                        g.FillPath(tbr, tp);
+                    TextRenderer.DrawText(g, lay.Entry.KindTag, _pillFont, tagRc, _theme.TextMuted,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+                    string timeStr = lay.Entry.Timestamp.ToLocalTime().ToString("dd/MM HH:mm");
+                    TextRenderer.DrawText(g, timeStr, _metaFont,
+                        new Rectangle(tagRc.Right + S(6), metaY, S(96), S(16)),
+                        _theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+                    // Hover quick action buttons (Copy / More)
+                    if (isHover || isSel)
+                    {
+                        Rectangle copyRc, moreRc;
+                        GetCardActionRects(r, out copyRc, out moreRc);
+                        bool chov = (_hoverControl == "card_copy_" + i);
+                        bool mhov = (_hoverControl == "card_more_" + i);
+
+                        using (var cp = RoundedRect(copyRc, S(4)))
+                        using (var cbr = new SolidBrush(chov ? _theme.AccentSoft : _theme.ChipBg))
+                            g.FillPath(cbr, cp);
+                        TextRenderer.DrawText(g, "Copy", _pillFont, copyRc, chov ? _theme.Accent : _theme.TextPrimary,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+                        using (var mp = RoundedRect(moreRc, S(4)))
+                        using (var mbr = new SolidBrush(mhov ? _theme.AccentSoft : _theme.ChipBg))
+                            g.FillPath(mbr, mp);
+                        TextRenderer.DrawText(g, "⋯", _pillFont, moreRc, mhov ? _theme.Accent : _theme.TextPrimary,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    }
                 }
             }
 
             g.ResetClip();
 
-            // Thin scrollbar
+            // Thin Fluent scrollbar
             var thumb = GetScrollbarThumbRect();
             if (!thumb.IsEmpty)
             {
-                using (var path = RoundedRect(thumb, Math.Max(2, thumb.Width / 2)))
-                using (var br = new SolidBrush(Color.FromArgb(190, 125, 132, 152)))
-                    g.FillPath(br, path);
+                using (var tp = RoundedRect(thumb, Math.Max(2, thumb.Width / 2)))
+                using (var tbr = new SolidBrush(_hoverThumb || _draggingThumb ? _theme.ScrollThumbHover : _theme.ScrollThumb))
+                    g.FillPath(tbr, tp);
             }
 
-            // Outer border
-            using (var pen = new Pen(_border, Math.Max(1f, _scale)))
+            // Footer bar (subtle tonal chrome matching header)
+            using (var fbg = new SolidBrush(_theme.HeaderBg))
+                g.FillRectangle(fbg, 0, Height - _footerH, Width, _footerH);
+            using (var fdiv = new Pen(_theme.Divider, Math.Max(1f, _scale)))
+                g.DrawLine(fdiv, 0, Height - _footerH, Width, Height - _footerH);
+
+            string status = !string.IsNullOrEmpty(_toastText)
+                ? _toastText
+                : (_settings.KeepOpen
+                    ? "Giữ mở · Click / 1-9: Dán · Tab: Đổi mục"
+                    : "Click / 1-9: Dán · Tab: Đổi mục · Esc: Đóng");
+            Color statusColor = !string.IsNullOrEmpty(_toastText)
+                ? (_toastIsError ? Color.FromArgb(255, 255, 118, 118) : _theme.Success)
+                : _theme.TextMuted;
+
+            TextRenderer.DrawText(g, status, _footerFont,
+                new Rectangle(S(12), Height - _footerH, Width - S(64), _footerH),
+                statusColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+
+            TextRenderer.DrawText(g, "v" + AppInfo.Version, _footerFont,
+                new Rectangle(Width - S(56), Height - _footerH, S(44), _footerH),
+                _theme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            // Outer 1px Fluent border
+            using (var pen = new Pen(_theme.OuterBorder, Math.Max(1f, _scale)))
                 g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+
+        private void DrawHeaderButton(Graphics g, Rectangle rc, string kind, bool hover, bool active, bool danger)
+        {
+            if (hover || active)
+            {
+                Color bg = (danger && hover) ? _theme.DangerHover : (active ? _theme.AccentSoft : _theme.CardHover);
+                using (var p = RoundedRect(rc, S(5)))
+                using (var br = new SolidBrush(bg))
+                    g.FillPath(br, p);
+            }
+            Color fg = (danger && hover) ? Color.White : (active ? _theme.Accent : _theme.TextPrimary);
+            int cx = rc.Left + rc.Width / 2;
+            int cy = rc.Top + rc.Height / 2;
+            float pw = Math.Max(1.4f, 1.4f * _scale);
+
+            if (kind == "mode")
+            {
+                if (_settings.Mode == TriggerMode.WinVThenP)
+                {
+                    TextRenderer.DrawText(g, "P", _tabFont, rc, fg,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                }
+                else
+                {
+                    // Parallel dual-pane vector icon
+                    using (var pen = new Pen(fg, pw))
+                    {
+                        g.DrawRectangle(pen, cx - S(6), cy - S(5), S(5), S(10));
+                        g.DrawRectangle(pen, cx + S(1), cy - S(5), S(5), S(10));
+                    }
+                }
+            }
+            else if (kind == "keep")
+            {
+                // Pushpin vector icon
+                using (var pen = new Pen(fg, pw))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLine(pen, cx - S(4), cy - S(5), cx + S(4), cy - S(5));
+                    g.DrawLine(pen, cx - S(3), cy - S(5), cx - S(4), cy + S(1));
+                    g.DrawLine(pen, cx + S(3), cy - S(5), cx + S(4), cy + S(1));
+                    g.DrawLine(pen, cx - S(6), cy + S(1), cx + S(6), cy + S(1));
+                    g.DrawLine(pen, cx, cy + S(1), cx, cy + S(6));
+                }
+            }
+            else if (kind == "refresh")
+            {
+                // Circular arrow vector icon
+                using (var pen = new Pen(fg, pw))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    int r = S(5);
+                    g.DrawArc(pen, cx - r, cy - r, r * 2, r * 2, -60, 290);
+                    g.DrawLine(pen, cx + S(2), cy - S(5), cx + S(5), cy - S(4));
+                    g.DrawLine(pen, cx + S(2), cy - S(5), cx + S(2), cy - S(1));
+                }
+            }
+            else if (kind == "close")
+            {
+                // Crisp X vector icon
+                using (var pen = new Pen(fg, pw))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    int d = S(4);
+                    g.DrawLine(pen, cx - d, cy - d, cx + d, cy + d);
+                    g.DrawLine(pen, cx + d, cy - d, cx - d, cy + d);
+                }
+            }
+        }
+
+        private void DrawTab(Graphics g, Rectangle rc, string label, bool active, bool hover)
+        {
+            if (hover && !active)
+            {
+                var hrc = new Rectangle(rc.Left + S(4), rc.Top + S(5), rc.Width - S(8), rc.Height - S(10));
+                using (var hp = RoundedRect(hrc, S(5)))
+                using (var hbr = new SolidBrush(_theme.CardHover))
+                    g.FillPath(hbr, hp);
+            }
+            TextRenderer.DrawText(g, label, _tabFont, rc, active ? _theme.TextPrimary : _theme.TextMuted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            if (active)
+            {
+                int indW = Math.Min(rc.Width - S(28), S(76));
+                var indRc = new Rectangle(rc.Left + (rc.Width - indW) / 2, rc.Bottom - S(3), indW, S(3));
+                using (var ip = RoundedRect(indRc, S(2)))
+                using (var ibr = new SolidBrush(_theme.Accent))
+                    g.FillPath(ibr, ip);
+            }
         }
 
         private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
@@ -1539,14 +2969,31 @@ namespace ClipboardPinsPanel
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_WHEEL_SCROLL)
+            if (m.Msg == WM_OPEN_FROM_WINV_P) { var h = OpenFromWinVPSignal; if (h != null) h(); return; }
+            if (m.Msg == WM_OPEN_PARALLEL) { var h = OpenParallelSignal; if (h != null) h(); return; }
+            if (m.Msg == WM_TOGGLE_STANDALONE) { var h = ToggleStandaloneSignal; if (h != null) h(); return; }
+            if (m.Msg == WM_HIDE_SIGNAL) { var h = HideSignal; if (h != null) h(); return; }
+            if (m.Msg == WM_WHEEL_SCROLL) { var h = WheelScrollSignal; if (h != null) h(m.WParam.ToInt32()); return; }
+            if (m.Msg == WM_NAV_KEY) { var h = NavKeySignal; if (h != null) h(m.WParam.ToInt32()); return; }
+            if (m.Msg == WM_FG_CHANGED) { var h = ForegroundChangedSignal; if (h != null) h(m.WParam); return; }
+            if (m.Msg == WM_WINV_DISARM)
             {
-                int delta = m.WParam.ToInt32();
-                var h = WheelScrollSignal;
-                if (h != null) h(delta);
+                int r = m.WParam.ToInt32();
+                string reason = r == 1 ? "Esc" : r == 2 ? "Enter" : r == 3 ? "Win+key" : r == 4 ? "Ctrl+key" : r == 9 ? "mouse click" : "signal";
+                var h = KeyWinVDisarmSignal;
+                if (h != null) h(reason);
                 return;
             }
-            if (m.Msg == Native.WM_MOUSEACTIVATE)
+            if (m.Msg == WM_DPICHANGED)
+            {
+                ApplyThemeAndDpi();
+                return;
+            }
+            if (m.Msg == WM_SETTINGCHANGE)
+            {
+                RefreshThemeIfChanged();
+            }
+            if (m.Msg == Native.WM_MOUSEACTIVATE && !_allowActivateOnce && !_searchFocused)
             {
                 m.Result = new IntPtr(Native.MA_NOACTIVATE);
                 return;
@@ -1556,7 +3003,15 @@ namespace ClipboardPinsPanel
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) DisposeFonts();
+            if (disposing)
+            {
+                _toastTimer.Stop();
+                _toastTimer.Dispose();
+                _toolTip.Dispose();
+                _cardMenu.Dispose();
+                if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Dispose();
+                DisposeFonts();
+            }
             base.Dispose(disposing);
         }
     }
@@ -1565,6 +3020,9 @@ namespace ClipboardPinsPanel
     {
         public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
+        public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_KEYUP = 0x0101;
         public const int WM_SYSKEYDOWN = 0x0104;
@@ -1576,22 +3034,35 @@ namespace ClipboardPinsPanel
         public const int WM_MOUSEACTIVATE = 0x0021;
         public const int MA_NOACTIVATE = 3;
 
-        public const int VK_LWIN = 0x5B;
-        public const int VK_RWIN = 0x5C;
-        public const int VK_V = 0x56;
+        public const int VK_TAB = 0x09;
+        public const int VK_RETURN = 0x0D;
+        public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12;
-        public const int VK_SHIFT = 0x10;
         public const int VK_ESCAPE = 0x1B;
+        public const int VK_LEFT = 0x25;
+        public const int VK_UP = 0x26;
+        public const int VK_RIGHT = 0x27;
+        public const int VK_DOWN = 0x28;
+        public const int VK_1 = 0x31;
+        public const int VK_9 = 0x39;
+        public const int VK_F = 0x46;
+        public const int VK_P = 0x50;
+        public const int VK_V = 0x56;
+        public const int VK_LWIN = 0x5B;
+        public const int VK_RWIN = 0x5C;
+        public const int VK_LCONTROL = 0xA2;
+        public const int VK_RCONTROL = 0xA3;
+        public const int VK_OEM_2 = 0xBF;
 
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_TOPMOST = 0x00000008;
         public const int WS_EX_NOACTIVATE = 0x08000000;
 
         public const int SW_HIDE = 0;
-        public const int SW_SHOWNOACTIVATE = 4;
 
         public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
 
@@ -1599,6 +3070,7 @@ namespace ClipboardPinsPanel
 
         public delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -1606,20 +3078,22 @@ namespace ClipboardPinsPanel
         [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
         [DllImport("user32.dll", SetLastError = true)] public static extern bool UnhookWindowsHookEx(IntPtr hhk);
         [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+        [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
         [DllImport("kernel32.dll", CharSet = CharSet.Auto)] public static extern IntPtr GetModuleHandle(string lpModuleName);
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-        [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
-        [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
         public static uint GetWindowDpi(IntPtr hwnd)
@@ -1636,9 +3110,30 @@ namespace ClipboardPinsPanel
             return 96u;
         }
 
-        public static List<IntPtr> FindAllTextInputHostWindows()
+        public static int GetWindowCloaked(IntPtr hwnd)
         {
-            var res = new List<IntPtr>();
+            int cloaked = -1;
+            try { DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(int)); }
+            catch { }
+            return cloaked;
+        }
+
+        public static string GetWindowProcessName(IntPtr hwnd)
+        {
+            try
+            {
+                uint pid;
+                GetWindowThreadProcessId(hwnd, out pid);
+                if (pid == 0) return "";
+                using (var p = Process.GetProcessById((int)pid))
+                    return p.ProcessName ?? "";
+            }
+            catch { return ""; }
+        }
+
+        public static IntPtr FindTextInputHostCoreWindow()
+        {
+            IntPtr found = IntPtr.Zero;
             EnumWindows((hWnd, lParam) =>
             {
                 uint pid;
@@ -1649,24 +3144,24 @@ namespace ClipboardPinsPanel
                     using (var p = Process.GetProcessById((int)pid))
                     {
                         if (string.Equals(p.ProcessName, "TextInputHost", StringComparison.OrdinalIgnoreCase))
-                            res.Add(hWnd);
+                        {
+                            var cls = new StringBuilder(128);
+                            GetClassName(hWnd, cls, 128);
+                            if (cls.ToString().IndexOf("CoreWindow", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                found = hWnd;
+                                return false;
+                            }
+                        }
                     }
                 }
                 catch { }
                 return true;
             }, IntPtr.Zero);
-            return res;
+            return found;
         }
 
-        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-        [StructLayout(LayoutKind.Sequential)]
-        public struct GUITHREADINFO
-        {
-            public int cbSize, flags;
-            public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
-            public RECT rcCaret;
-        }
         [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion U; }
         [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
         [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
@@ -1674,18 +3169,31 @@ namespace ClipboardPinsPanel
 
         private const uint INPUT_KEYBOARD = 1;
         private const uint KEYEVENTF_KEYUP = 0x0002;
-        private static INPUT KeyInput(ushort vk, bool up)
+
+        private static INPUT KeyInput(ushort vk, bool up, IntPtr tag)
         {
-            return new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = up ? KEYEVENTF_KEYUP : 0 } } };
+            return new INPUT
+            {
+                type = INPUT_KEYBOARD,
+                U = new InputUnion { ki = new KEYBDINPUT { wVk = vk, dwFlags = up ? KEYEVENTF_KEYUP : 0, dwExtraInfo = tag } }
+            };
         }
-        public static void SendKeyTap(ushort vk)
+
+        public static void SendKeyTap(ushort vk, IntPtr tag)
         {
-            var inputs = new[] { KeyInput(vk, false), KeyInput(vk, true) };
+            var inputs = new[] { KeyInput(vk, false, tag), KeyInput(vk, true, tag) };
             SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
-        public static void SendCtrlV()
+
+        public static void SendCtrlV(IntPtr tag)
         {
-            var inputs = new[] { KeyInput(VK_CONTROL, false), KeyInput(VK_V, false), KeyInput(VK_V, true), KeyInput(VK_CONTROL, true) };
+            var inputs = new[]
+            {
+                KeyInput(VK_CONTROL, false, tag),
+                KeyInput(VK_V, false, tag),
+                KeyInput(VK_V, true, tag),
+                KeyInput(VK_CONTROL, true, tag)
+            };
             SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
     }

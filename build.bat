@@ -1,11 +1,17 @@
 @echo off
+chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
 set FX=C:\Windows\Microsoft.NET\Framework64\v4.0.30319
 set WM=C:\Windows\System32\WinMetadata
 
-"%CSC%" /nologo /target:winexe /platform:x64 /optimize+ ^
+if not exist "%CSC%" (
+  echo [LOI] Khong tim thay csc.exe tai %CSC%
+  exit /b 1
+)
+
+"%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /warn:4 ^
   /win32manifest:"%~dp0ClipboardPinsPanel.exe.manifest" ^
   /out:"%~dp0ClipboardPinsPanel.exe" ^
   /r:"%FX%\System.dll" ^
@@ -29,5 +35,5 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
-echo BUILD OK: "%~dp0ClipboardPinsPanel.exe"
+echo BUILD OK v4.0.1: "%~dp0ClipboardPinsPanel.exe"
 exit /b 0

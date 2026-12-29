@@ -10,6 +10,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -34,14 +35,14 @@ using DrawingSize = System.Drawing.Size;
 [assembly: AssemblyTitle("Clipboard Pins Panel")]
 [assembly: AssemblyDescription("Windows 11 Fluent Clipboard History & Pins panel (Win+Shift+Z / Win+V -> P)")]
 [assembly: AssemblyProduct("Clipboard Pins Panel")]
-[assembly: AssemblyVersion("4.3.0.0")]
-[assembly: AssemblyFileVersion("4.3.0.0")]
+[assembly: AssemblyVersion("4.3.1.0")]
+[assembly: AssemblyFileVersion("4.3.1.0")]
 
 namespace ClipboardPinsPanel
 {
     static class AppInfo
     {
-        public const string Version = "4.3.0";
+        public const string Version = "4.3.1";
         public const string DisplayName = "Clipboard Pins Panel";
         public const string MutexName = "Local\\ClipboardPinsPanel_SingleInstance_v4";
         public const string AutoStartTaskName = "ClipboardPinsPanel_AutoStart";
@@ -2161,6 +2162,8 @@ namespace ClipboardPinsPanel
                     catch { fsCheckOk = false; }
                     string rectsTestDetail;
                     bool rectsTestOk = app.Panel.TestActionRectsNoOverlap(out rectsTestDetail);
+                    string thumbLifeDetail;
+                    bool thumbLifeOk = app.RunThumbnailLifecycleSelfTest(out thumbLifeDetail);
                     bool hookOk = app.KeyboardHookHandle != IntPtr.Zero;
                     bool winEventOk = app.WinEventHookHandle != IntPtr.Zero;
 
@@ -2170,7 +2173,7 @@ namespace ClipboardPinsPanel
 
                     allOk = defaultTabOk && dpiOk && pinsOk && scrollOk && tabOk && searchOk && navOk && pGateOk
                             && urlTestOk && localPinTestOk && pinOrderOk && classifierOk && htmlImgOk && histStoreOk && hotkeyOk
-                            && edgeTriggerOk && fsCheckOk && rectsTestOk
+                            && edgeTriggerOk && fsCheckOk && rectsTestOk && thumbLifeOk
                             && sizeOk && hookOk && panelVis && hiddenFinal && pngPinnedOk && pngRecentOk;
 
                     sb.AppendLine("SELF_TEST_RESULT=" + (allOk ? "PASS" : "FAIL"));
@@ -2180,6 +2183,7 @@ namespace ClipboardPinsPanel
                     sb.AppendLine("classifier_test=" + classifierDetail + " ok=" + classifierOk);
                     sb.AppendLine("html_img_test=" + htmlImgDetail + " ok=" + htmlImgOk);
                     sb.AppendLine("history_store_test=" + histStoreDetail + " ok=" + histStoreOk);
+                    sb.AppendLine("thumb_lifecycle_test=" + thumbLifeDetail + " ok=" + thumbLifeOk);
                     sb.AppendLine("dpi=" + dpi + " scale=" + scale.ToString("0.00") + " ok=" + dpiOk);
                     sb.AppendLine("theme=" + (app.Panel.Theme.IsDark ? "Dark" : "Light"));
                     sb.AppendLine("panel_size=" + pw + "x" + ph + " ok=" + sizeOk);
@@ -2284,9 +2288,16 @@ namespace ClipboardPinsPanel
         private uint _ignoreClipboardUntilTick;
         private bool _isCapturingHotkey;
         private HotkeyDialog _activeHotkeyDialog;
+        private sealed class RefBitmapComparer : IEqualityComparer<Bitmap>
+        {
+            public bool Equals(Bitmap x, Bitmap y) { return object.ReferenceEquals(x, y); }
+            public int GetHashCode(Bitmap obj) { return RuntimeHelpers.GetHashCode(obj); }
+        }
+
         private readonly object _thumbLock = new object();
         private readonly Dictionary<string, Bitmap> _thumbCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
         private readonly LinkedList<string> _thumbLru = new LinkedList<string>();
+        private readonly List<Bitmap> _retiredThumbs = new List<Bitmap>();
         private const int MAX_RAM_THUMBS = 90;
 
         private bool _isLoading;
@@ -2477,6 +2488,117 @@ namespace ClipboardPinsPanel
         public int CountLoadedThumbnails()
         {
             lock (_thumbLock) { return _thumbCache.Count(kv => kv.Value != null); }
+        }
+        public bool RunThumbnailLifecycleSelfTest(out string detail)
+        {
+            var prevPinned = _pinnedItems;
+            var prevRecent = _recentItems;
+            PanelTab prevTab = _panel.ActiveTab;
+            Dictionary<string, Bitmap> savedCache;
+            List<string> savedLru;
+            List<Bitmap> savedRetired;
+            lock (_thumbLock)
+            {
+                savedCache = new Dictionary<string, Bitmap>(_thumbCache, StringComparer.OrdinalIgnoreCase);
+                savedLru = new List<string>(_thumbLru);
+                savedRetired = new List<Bitmap>(_retiredThumbs);
+                _thumbCache.Clear();
+                _thumbLru.Clear();
+                _retiredThumbs.Clear();
+            }
+
+            const string testId = "__selftest_thumb_replace__";
+            var extraIds = new List<string>();
+            Bitmap bm1 = null;
+            Bitmap bm2 = null;
+            try
+            {
+                bm1 = new Bitmap(24, 16, PixelFormat.Format32bppArgb);
+                bm2 = new Bitmap(32, 18, PixelFormat.Format32bppArgb);
+                PutThumbInCache(testId, bm1);
+
+                var entry = new ClipEntry
+                {
+                    Id = testId,
+                    KindTag = "IMG",
+                    Preview = "SelfTest Image",
+                    SearchText = "selftest image",
+                    Timestamp = DateTimeOffset.UtcNow,
+                    Thumbnail = bm1
+                };
+
+                // Overwrite same id (dedup/bg-refresh) AND exceed MAX_RAM_THUMBS to trigger LRU eviction
+                PutThumbInCache(testId, bm2);
+                for (int i = 0; i < MAX_RAM_THUMBS + 6; i++)
+                {
+                    string eid = "__selftest_lru_" + i;
+                    extraIds.Add(eid);
+                    PutThumbInCache(eid, new Bitmap(8, 8, PixelFormat.Format32bppArgb));
+                }
+
+                int w1, h1;
+                bool aliveAfterReplaceAndEvict = ClipboardPanelForm.TryGetImageSize(bm1, out w1, out h1) && w1 == 24 && h1 == 16;
+
+                var testRecent = new List<ClipEntry> { entry };
+                _recentItems = testRecent;
+                _panel.SetTab(PanelTab.Recent);
+                _panel.SetItems(prevPinned, testRecent);
+
+                bool paintOk = false;
+                using (var canvas = new Bitmap(Math.Max(1, _panel.Width), Math.Max(1, _panel.Height)))
+                {
+                    _panel.DrawToBitmap(canvas, new Rectangle(0, 0, canvas.Width, canvas.Height));
+                    paintOk = true;
+                }
+
+                // Restore real lists & retire all temporary test bitmaps
+                _pinnedItems = prevPinned;
+                _recentItems = prevRecent;
+                _panel.SetItems(prevPinned, prevRecent);
+                _panel.SetTab(prevTab);
+
+                lock (_thumbLock)
+                {
+                    foreach (var kv in _thumbCache)
+                        if (kv.Value != null) RetireThumbLocked(kv.Value);
+                    _thumbCache.Clear();
+                    _thumbLru.Clear();
+                }
+                ReapRetiredThumbnails();
+
+                int retiredLeft;
+                lock (_thumbLock) { retiredLeft = _retiredThumbs.Count; }
+                int wAfter, hAfter;
+                bool disposedAfterReap = !ClipboardPanelForm.TryGetImageSize(bm1, out wAfter, out hAfter);
+
+                detail = "alive=" + aliveAfterReplaceAndEvict + ",paint=" + paintOk + ",disposed_after_reap=" + disposedAfterReap + ",retired_left=" + retiredLeft;
+                return aliveAfterReplaceAndEvict && paintOk && disposedAfterReap && retiredLeft == 0;
+            }
+            catch (Exception ex)
+            {
+                _pinnedItems = prevPinned;
+                _recentItems = prevRecent;
+                _panel.SetItems(prevPinned, prevRecent);
+                _panel.SetTab(prevTab);
+                detail = "ex=" + ex.GetType().Name + ":" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                lock (_thumbLock)
+                {
+                    foreach (var kv in _thumbCache)
+                        if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
+                    for (int i = 0; i < _retiredThumbs.Count; i++)
+                        if (_retiredThumbs[i] != null) { try { _retiredThumbs[i].Dispose(); } catch { } }
+                    _thumbCache.Clear();
+                    _thumbLru.Clear();
+                    _retiredThumbs.Clear();
+                    foreach (var kv in savedCache) _thumbCache[kv.Key] = kv.Value;
+                    for (int i = 0; i < savedLru.Count; i++) _thumbLru.AddLast(savedLru[i]);
+                    _retiredThumbs.AddRange(savedRetired);
+                }
+            }
         }
         public string FindSampleSearchToken()
         {
@@ -3445,8 +3567,9 @@ namespace ClipboardPinsPanel
                                     try
                                     {
                                         using (var ms = new MemoryStream(thumbPng))
+                                        using (var tmp = Image.FromStream(ms))
                                         {
-                                            var bm = new Bitmap(Image.FromStream(ms));
+                                            var bm = new Bitmap(tmp);
                                             PutThumbInCache(saved.Id, bm);
                                         }
                                     }
@@ -3561,8 +3684,9 @@ namespace ClipboardPinsPanel
                         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
                         File.WriteAllBytes(tp, thumbPng);
                         using (var tms = new MemoryStream(thumbPng))
+                        using (var tmp = Image.FromStream(tms))
                         {
-                            var bm = new Bitmap(Image.FromStream(tms));
+                            var bm = new Bitmap(tmp);
                             PutThumbInCache(id, bm);
                         }
                         ScheduleReload(60);
@@ -3608,8 +3732,9 @@ namespace ClipboardPinsPanel
                     if (thumbPng != null)
                     {
                         using (var tms = new MemoryStream(thumbPng))
+                        using (var tmp = Image.FromStream(tms))
                         {
-                            var bm = new Bitmap(Image.FromStream(tms));
+                            var bm = new Bitmap(tmp);
                             PutThumbInCache(id, bm);
                         }
                     }
@@ -3667,6 +3792,23 @@ namespace ClipboardPinsPanel
             catch { return null; }
         }
 
+        private void RetireThumbLocked(Bitmap bm)
+        {
+            if (bm == null) return;
+            for (int i = 0; i < _retiredThumbs.Count; i++)
+            {
+                if (object.ReferenceEquals(_retiredThumbs[i], bm)) return;
+            }
+            _retiredThumbs.Add(bm);
+        }
+
+        private void TouchThumbLruLocked(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            _thumbLru.Remove(id);
+            _thumbLru.AddLast(id);
+        }
+
         private void PutThumbInCache(string id, Bitmap bm)
         {
             if (string.IsNullOrEmpty(id) || bm == null) return;
@@ -3675,15 +3817,15 @@ namespace ClipboardPinsPanel
                 Bitmap prev;
                 if (_thumbCache.TryGetValue(id, out prev))
                 {
-                    if (prev != null && !object.ReferenceEquals(prev, bm)) prev.Dispose();
+                    if (prev != null && !object.ReferenceEquals(prev, bm))
+                        RetireThumbLocked(prev);
                     _thumbCache[id] = bm;
-                    _thumbLru.Remove(id);
                 }
                 else
                 {
                     _thumbCache[id] = bm;
                 }
-                _thumbLru.AddLast(id);
+                TouchThumbLruLocked(id);
                 while (_thumbLru.Count > MAX_RAM_THUMBS)
                 {
                     string oldest = _thumbLru.First.Value;
@@ -3691,9 +3833,60 @@ namespace ClipboardPinsPanel
                     Bitmap oldBm;
                     if (_thumbCache.TryGetValue(oldest, out oldBm))
                     {
-                        if (oldBm != null) oldBm.Dispose();
+                        if (oldBm != null) RetireThumbLocked(oldBm);
                         _thumbCache.Remove(oldest);
                     }
+                }
+            }
+        }
+
+        private void ReapRetiredThumbnails()
+        {
+            var active = new HashSet<Bitmap>(new RefBitmapComparer());
+            if (_pinnedItems != null)
+            {
+                for (int i = 0; i < _pinnedItems.Count; i++)
+                {
+                    if (_pinnedItems[i] != null && _pinnedItems[i].Thumbnail != null)
+                        active.Add(_pinnedItems[i].Thumbnail);
+                }
+            }
+            if (_recentItems != null)
+            {
+                for (int i = 0; i < _recentItems.Count; i++)
+                {
+                    if (_recentItems[i] != null && _recentItems[i].Thumbnail != null)
+                        active.Add(_recentItems[i].Thumbnail);
+                }
+            }
+            if (_panel != null) _panel.CollectActiveThumbnails(active);
+
+            List<Bitmap> toDispose = null;
+            lock (_thumbLock)
+            {
+                if (_retiredThumbs.Count == 0) return;
+                for (int i = _retiredThumbs.Count - 1; i >= 0; i--)
+                {
+                    Bitmap bm = _retiredThumbs[i];
+                    if (bm == null)
+                    {
+                        _retiredThumbs.RemoveAt(i);
+                        continue;
+                    }
+                    if (!active.Contains(bm))
+                    {
+                        if (toDispose == null) toDispose = new List<Bitmap>();
+                        toDispose.Add(bm);
+                        _retiredThumbs.RemoveAt(i);
+                    }
+                }
+            }
+
+            if (toDispose != null)
+            {
+                for (int i = 0; i < toDispose.Count; i++)
+                {
+                    try { toDispose[i].Dispose(); } catch { }
                 }
             }
         }
@@ -3701,14 +3894,26 @@ namespace ClipboardPinsPanel
         private Bitmap ResolveEntryThumbnail(ClipEntry entry)
         {
             if (entry == null) return null;
-            if (entry.Thumbnail != null) return entry.Thumbnail;
+            int w, h;
+            if (entry.Thumbnail != null)
+            {
+                if (ClipboardPanelForm.TryGetImageSize(entry.Thumbnail, out w, out h))
+                    return entry.Thumbnail;
+                entry.Thumbnail = null;
+            }
             lock (_thumbLock)
             {
                 Bitmap cached;
                 if (_thumbCache.TryGetValue(entry.Id, out cached) && cached != null)
                 {
-                    entry.Thumbnail = cached;
-                    return cached;
+                    if (ClipboardPanelForm.TryGetImageSize(cached, out w, out h))
+                    {
+                        TouchThumbLruLocked(entry.Id);
+                        entry.Thumbnail = cached;
+                        return cached;
+                    }
+                    _thumbCache.Remove(entry.Id);
+                    _thumbLru.Remove(entry.Id);
                 }
             }
             string tp = entry.ThumbPath;
@@ -3884,6 +4089,7 @@ namespace ClipboardPinsPanel
                 _pinnedItems = pinned;
                 _recentItems = recent;
                 _panel.SetItems(pinned, recent);
+                ReapRetiredThumbnails();
                 _miSummary.Text = "Gần đây: " + recent.Count + "/" + _settings.MaxHistory + " · Đã ghim: " + pinned.Count;
                 _tray.Text = "Clipboard Pins (" + recent.Count + " gần đây · " + pinned.Count + " ghim) · v" + AppInfo.Version;
                 if (userTriggered)
@@ -3912,7 +4118,20 @@ namespace ClipboardPinsPanel
             lock (_thumbLock)
             {
                 Bitmap existing;
-                if (_thumbCache.TryGetValue(rec.Id, out existing)) thumb = existing;
+                if (_thumbCache.TryGetValue(rec.Id, out existing) && existing != null)
+                {
+                    int w, h;
+                    if (ClipboardPanelForm.TryGetImageSize(existing, out w, out h))
+                    {
+                        TouchThumbLruLocked(rec.Id);
+                        thumb = existing;
+                    }
+                    else
+                    {
+                        _thumbCache.Remove(rec.Id);
+                        _thumbLru.Remove(rec.Id);
+                    }
+                }
             }
             string search = ((rec.FullText ?? "") + " " + (rec.Preview ?? "") + " " + (rec.KindTag ?? "") + " " + (rec.ShortExtSummary ?? "") + " " + (rec.SourceApp ?? "")).ToLowerInvariant();
             return new ClipEntry
@@ -4050,14 +4269,28 @@ namespace ClipboardPinsPanel
             Bitmap thumb = null;
             if (kind == "IMG")
             {
+                bool needPut = false;
                 lock (_thumbLock)
                 {
-                    if (!_thumbCache.TryGetValue(rec.Id, out thumb) || thumb == null)
+                    if (_thumbCache.TryGetValue(rec.Id, out thumb) && thumb != null)
                     {
-                        thumb = _localPins.LoadThumbnail(rec.Id);
-                        if (thumb != null) _thumbCache[rec.Id] = thumb;
+                        int w, h;
+                        if (ClipboardPanelForm.TryGetImageSize(thumb, out w, out h))
+                            TouchThumbLruLocked(rec.Id);
+                        else
+                        {
+                            _thumbCache.Remove(rec.Id);
+                            _thumbLru.Remove(rec.Id);
+                            thumb = null;
+                        }
                     }
                 }
+                if (thumb == null)
+                {
+                    thumb = _localPins.LoadThumbnail(rec.Id);
+                    needPut = (thumb != null);
+                }
+                if (needPut) PutThumbInCache(rec.Id, thumb);
             }
 
             return new ClipEntry
@@ -4081,7 +4314,17 @@ namespace ClipboardPinsPanel
             lock (_thumbLock)
             {
                 Bitmap existing;
-                if (_thumbCache.TryGetValue(id, out existing)) return existing;
+                if (_thumbCache.TryGetValue(id, out existing) && existing != null)
+                {
+                    int ew, eh;
+                    if (ClipboardPanelForm.TryGetImageSize(existing, out ew, out eh))
+                    {
+                        TouchThumbLruLocked(id);
+                        return existing;
+                    }
+                    _thumbCache.Remove(id);
+                    _thumbLru.Remove(id);
+                }
             }
 
             try
@@ -4120,12 +4363,7 @@ namespace ClipboardPinsPanel
                         g.DrawImage(full, 0, 0, tw, th);
                     }
 
-                    lock (_thumbLock)
-                    {
-                        Bitmap prev;
-                        if (_thumbCache.TryGetValue(id, out prev) && prev != null) prev.Dispose();
-                        _thumbCache[id] = thumb;
-                    }
+                    PutThumbInCache(id, thumb);
                     return thumb;
                 }
             }
@@ -4333,13 +4571,15 @@ namespace ClipboardPinsPanel
             if (!entry.IsPinned)
             {
                 byte[] thumbBytes = null;
-                if (entry.KindTag == "IMG" && entry.Thumbnail != null)
+                Bitmap pinThumb = (entry.KindTag == "IMG") ? (entry.Thumbnail ?? ResolveEntryThumbnail(entry)) : null;
+                int ptw, pth;
+                if (pinThumb != null && ClipboardPanelForm.TryGetImageSize(pinThumb, out ptw, out pth))
                 {
                     try
                     {
                         using (var ms = new MemoryStream())
                         {
-                            entry.Thumbnail.Save(ms, ImageFormat.Png);
+                            pinThumb.Save(ms, ImageFormat.Png);
                             thumbBytes = ms.ToArray();
                         }
                     }
@@ -4460,19 +4700,33 @@ namespace ClipboardPinsPanel
                     _winEventHook = IntPtr.Zero;
                 }
 
-                lock (_thumbLock)
-                {
-                    foreach (var kv in _thumbCache)
-                    {
-                        if (kv.Value != null) kv.Value.Dispose();
-                    }
-                    _thumbCache.Clear();
-                }
-
                 _tray.Visible = false;
                 _tray.Dispose();
                 _edgeTrigger.Dispose();
                 _panel.Dispose();
+
+                lock (_thumbLock)
+                {
+                    var disposed = new HashSet<Bitmap>(new RefBitmapComparer());
+                    foreach (var kv in _thumbCache)
+                    {
+                        if (kv.Value != null && disposed.Add(kv.Value))
+                        {
+                            try { kv.Value.Dispose(); } catch { }
+                        }
+                    }
+                    _thumbCache.Clear();
+                    _thumbLru.Clear();
+                    for (int i = 0; i < _retiredThumbs.Count; i++)
+                    {
+                        var rb = _retiredThumbs[i];
+                        if (rb != null && disposed.Add(rb))
+                        {
+                            try { rb.Dispose(); } catch { }
+                        }
+                    }
+                    _retiredThumbs.Clear();
+                }
             }
             base.Dispose(disposing);
         }
@@ -4605,6 +4859,8 @@ namespace ClipboardPinsPanel
         private Font _metaFont;
         private Font _badgeFont;
         private Font _footerFont;
+        private string _loadedFontFamily = "";
+        private float _loadedFontScale;
 
         struct CardLayout
         {
@@ -4787,18 +5043,58 @@ namespace ClipboardPinsPanel
 
         private void InitFonts()
         {
-            DisposeFonts();
             string family = PickUiFont();
-            _titleFont = new Font(family, 12f, FontStyle.Bold);
-            _pillFont = new Font(family, 7.5f, FontStyle.Bold);
-            _iconFont = new Font("Segoe UI Symbol", 10f, FontStyle.Regular);
-            _tabFont = new Font(family, 9.5f, FontStyle.Bold);
-            _searchFont = new Font(family, 9.25f, FontStyle.Regular);
-            _textFont = new Font(family, 9.5f, FontStyle.Regular);
-            _metaFont = new Font(family, 7.75f, FontStyle.Regular);
-            _badgeFont = new Font(family, 8f, FontStyle.Bold);
-            _footerFont = new Font(family, 7.75f, FontStyle.Regular);
-            if (_searchBox != null) _searchBox.Font = _searchFont;
+            if (_searchFont != null && string.Equals(_loadedFontFamily, family, StringComparison.OrdinalIgnoreCase) && Math.Abs(_loadedFontScale - _scale) < 0.001f)
+            {
+                return;
+            }
+            _loadedFontFamily = family;
+            _loadedFontScale = _scale;
+
+            Font newTitle = new Font(family, 12f, FontStyle.Bold);
+            Font newPill = new Font(family, 7.5f, FontStyle.Bold);
+            Font newIcon = new Font("Segoe UI Symbol", 10f, FontStyle.Regular);
+            Font newTab = new Font(family, 9.5f, FontStyle.Bold);
+            Font newSearch = new Font(family, 9.25f, FontStyle.Regular);
+            Font newText = new Font(family, 9.5f, FontStyle.Regular);
+            Font newMeta = new Font(family, 7.75f, FontStyle.Regular);
+            Font newBadge = new Font(family, 8f, FontStyle.Bold);
+            Font newFooter = new Font(family, 7.75f, FontStyle.Regular);
+
+            Font oldTitle = _titleFont;
+            Font oldPill = _pillFont;
+            Font oldIcon = _iconFont;
+            Font oldTab = _tabFont;
+            Font oldSearch = _searchFont;
+            Font oldText = _textFont;
+            Font oldMeta = _metaFont;
+            Font oldBadge = _badgeFont;
+            Font oldFooter = _footerFont;
+
+            _titleFont = newTitle;
+            _pillFont = newPill;
+            _iconFont = newIcon;
+            _tabFont = newTab;
+            _searchFont = newSearch;
+            _textFont = newText;
+            _metaFont = newMeta;
+            _badgeFont = newBadge;
+            _footerFont = newFooter;
+            if (_searchBox != null && !_searchBox.IsDisposed)
+            {
+                _searchBox.Font = Control.DefaultFont;
+                _searchBox.Font = _searchFont;
+            }
+
+            if (oldTitle != null) oldTitle.Dispose();
+            if (oldPill != null) oldPill.Dispose();
+            if (oldIcon != null) oldIcon.Dispose();
+            if (oldTab != null) oldTab.Dispose();
+            if (oldSearch != null) oldSearch.Dispose();
+            if (oldText != null) oldText.Dispose();
+            if (oldMeta != null) oldMeta.Dispose();
+            if (oldBadge != null) oldBadge.Dispose();
+            if (oldFooter != null) oldFooter.Dispose();
         }
 
         private static string PickUiFont()
@@ -4923,6 +5219,43 @@ namespace ClipboardPinsPanel
 
             _viewportTop = _headerH + _tabBarH + _searchBarH;
             _viewportBottom = Height - _footerH - S(2);
+        }
+
+        public static bool TryGetImageSize(Image img, out int w, out int h)
+        {
+            w = 0;
+            h = 0;
+            if (img == null) return false;
+            try
+            {
+                w = img.Width;
+                h = img.Height;
+                return w > 0 && h > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void CollectActiveThumbnails(HashSet<Bitmap> target)
+        {
+            if (target == null) return;
+            for (int i = 0; i < _pinnedItems.Count; i++)
+            {
+                if (_pinnedItems[i] != null && _pinnedItems[i].Thumbnail != null)
+                    target.Add(_pinnedItems[i].Thumbnail);
+            }
+            for (int i = 0; i < _recentItems.Count; i++)
+            {
+                if (_recentItems[i] != null && _recentItems[i].Thumbnail != null)
+                    target.Add(_recentItems[i].Thumbnail);
+            }
+            for (int i = 0; i < _layouts.Count; i++)
+            {
+                if (_layouts[i].Entry != null && _layouts[i].Entry.Thumbnail != null)
+                    target.Add(_layouts[i].Entry.Thumbnail);
+            }
         }
 
         public void SetItems(List<ClipEntry> pinned, List<ClipEntry> recent)
@@ -5101,7 +5434,21 @@ namespace ClipboardPinsPanel
                 }
                 catch { fullPreviewBmp = null; }
             }
-            Image previewImg = fullPreviewBmp ?? entry.Thumbnail ?? (ResolveThumbnail != null ? ResolveThumbnail(entry) : null);
+            Image previewImg = fullPreviewBmp;
+            if (previewImg == null)
+            {
+                Image srcImg = entry.Thumbnail ?? (ResolveThumbnail != null ? ResolveThumbnail(entry) : null);
+                int sw, sh;
+                if (TryGetImageSize(srcImg, out sw, out sh))
+                {
+                    try
+                    {
+                        fullPreviewBmp = new Bitmap(srcImg);
+                        previewImg = fullPreviewBmp;
+                    }
+                    catch { fullPreviewBmp = null; previewImg = null; }
+                }
+            }
 
             if (isMultiFile && entry.IsImageStack && previewImg != null)
             {
@@ -5244,14 +5591,25 @@ namespace ClipboardPinsPanel
                     bool hasImgVisual = (entry.KindTag == "IMG") && (entry.Thumbnail != null || !string.IsNullOrEmpty(entry.ThumbPath));
                     if (hasImgVisual)
                     {
-                        if (entry.Thumbnail != null)
+                        int tw = 0, th = 0;
+                        bool hasValidThumb = TryGetImageSize(entry.Thumbnail, out tw, out th);
+                        if (!hasValidThumb && entry.Thumbnail != null)
+                        {
+                            entry.Thumbnail = null;
+                            if (ResolveThumbnail != null)
+                            {
+                                var reloaded = ResolveThumbnail(entry);
+                                hasValidThumb = TryGetImageSize(reloaded, out tw, out th);
+                            }
+                        }
+                        if (hasValidThumb)
                         {
                             int maxImgH = S(92);
                             int maxImgW = textW;
-                            double ratio = Math.Min((double)maxImgW / Math.Max(1, entry.Thumbnail.Width),
-                                                    (double)maxImgH / Math.Max(1, entry.Thumbnail.Height));
+                            double ratio = Math.Min((double)maxImgW / Math.Max(1, tw),
+                                                    (double)maxImgH / Math.Max(1, th));
                             if (ratio > 1.0) ratio = 1.0;
-                            bodyH = Math.Max(S(48), (int)Math.Round(entry.Thumbnail.Height * ratio));
+                            bodyH = Math.Max(S(48), (int)Math.Round(th * ratio));
                         }
                         else
                         {
@@ -5807,22 +6165,34 @@ namespace ClipboardPinsPanel
                     int bodyMaxH = Math.Max(S(18), r.Height - innerPadY * 2 - metaH - S(4));
 
                     Bitmap entryThumb = lay.Entry.Thumbnail;
-                    if (entryThumb == null && lay.Entry.KindTag == "IMG" && !string.IsNullOrEmpty(lay.Entry.ThumbPath) && ResolveThumbnail != null)
+                    int tw = 0, th = 0;
+                    bool validThumb = TryGetImageSize(entryThumb, out tw, out th);
+                    if (!validThumb)
                     {
-                        entryThumb = ResolveThumbnail(lay.Entry);
+                        if (entryThumb != null)
+                        {
+                            lay.Entry.Thumbnail = null;
+                            entryThumb = null;
+                        }
+                        if (lay.Entry.KindTag == "IMG" && !string.IsNullOrEmpty(lay.Entry.ThumbPath) && ResolveThumbnail != null)
+                        {
+                            entryThumb = ResolveThumbnail(lay.Entry);
+                            validThumb = TryGetImageSize(entryThumb, out tw, out th);
+                        }
                     }
 
                     bool isMultiStack = (lay.Entry.FilePaths != null && lay.Entry.FilePaths.Length > 1);
-                    if (lay.Entry.KindTag == "IMG" && entryThumb != null)
+                    bool drewImage = false;
+                    if (lay.Entry.KindTag == "IMG" && validThumb)
                     {
                         int stackReserve = (isMultiStack && lay.Entry.IsImageStack) ? S(6) : 0;
                         int availW = Math.Max(S(24), textW - stackReserve);
                         int availH = Math.Max(S(24), bodyMaxH - stackReserve);
-                        double ratio = Math.Min((double)availW / Math.Max(1, entryThumb.Width),
-                                                (double)availH / Math.Max(1, entryThumb.Height));
+                        double ratio = Math.Min((double)availW / Math.Max(1, tw),
+                                                (double)availH / Math.Max(1, th));
                         if (ratio > 1.0) ratio = 1.0;
-                        int iw = Math.Max(S(24), (int)Math.Round(entryThumb.Width * ratio));
-                        int ih = Math.Max(S(24), (int)Math.Round(entryThumb.Height * ratio));
+                        int iw = Math.Max(S(24), (int)Math.Round(tw * ratio));
+                        int ih = Math.Max(S(24), (int)Math.Round(th * ratio));
                         var imgRc = new Rectangle(textX, r.Top + innerPadY, iw, ih);
 
                         // Stacked paper edges for multi-image copy (e.g. 23 images in folder)
@@ -5840,12 +6210,21 @@ namespace ClipboardPinsPanel
                             }
                         }
 
-                        g.DrawImage(entryThumb, imgRc);
-                        using (var ipen = new Pen(_theme.CardBorder, 1f))
-                            g.DrawRectangle(ipen, imgRc);
+                        try
+                        {
+                            g.DrawImage(entryThumb, imgRc);
+                            drewImage = true;
+                            using (var ipen = new Pen(_theme.CardBorder, 1f))
+                                g.DrawRectangle(ipen, imgRc);
+                        }
+                        catch (Exception dex)
+                        {
+                            lay.Entry.Thumbnail = null;
+                            Logger.Log("DrawImage skipped id=" + lay.Entry.Id + ": " + dex.Message);
+                        }
 
                         // Floating count badge on top-right of image stack
-                        if (isMultiStack && lay.Entry.IsImageStack)
+                        if (drewImage && isMultiStack && lay.Entry.IsImageStack)
                         {
                             string countLabel = (lay.Entry.ImageCount == lay.Entry.FilePaths.Length)
                                 ? (lay.Entry.FilePaths.Length + " ảnh")
@@ -5865,7 +6244,7 @@ namespace ClipboardPinsPanel
                                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                         }
                     }
-                    else
+                    if (!drewImage)
                     {
                         TextRenderer.DrawText(g, lay.Entry.Preview, _textFont,
                             new Rectangle(textX, r.Top + innerPadY, textW, bodyMaxH),
@@ -6251,9 +6630,9 @@ namespace ClipboardPinsPanel
                 _toolTip.Dispose();
                 _cardMenu.Dispose();
                 if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Dispose();
-                DisposeFonts();
             }
             base.Dispose(disposing);
+            if (disposing) DisposeFonts();
         }
     }
 

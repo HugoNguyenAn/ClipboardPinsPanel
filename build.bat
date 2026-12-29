@@ -35,5 +35,5 @@ if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1
 )
-echo BUILD OK v4.3.0: "%~dp0ClipboardPinsPanel.exe"
+echo BUILD OK v4.3.1: "%~dp0ClipboardPinsPanel.exe"
 exit /b 0

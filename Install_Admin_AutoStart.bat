@@ -19,7 +19,7 @@ if errorlevel 1 (
 )
 
 echo ========================================================
-echo  Clipboard Pins Panel v4.3.0 — Cai chay Admin cao nhat
+echo  Clipboard Pins Panel v4.3.1 — Cai chay Admin cao nhat
 echo ========================================================
 echo [1/3] Tam tat phien ban cu (neu dang chay)...
 taskkill /F /IM ClipboardPinsPanel.exe >nul 2>&1
@@ -48,7 +48,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [XONG] Clipboard Pins Panel v4.3.0 dang chay quyen Admin cao nhat!
+echo [XONG] Clipboard Pins Panel v4.3.1 dang chay quyen Admin cao nhat!
 echo  - Mo nhanh: Win + Shift + Z (co the doi phim tat trong menu khay he thong)
 echo  - Hoac: Win + V roi nhan P | Click thanh tab mep man hinh | Click icon khay
 echo.

@@ -1,4 +1,4 @@
-Clipboard Pins Panel v4.3.0 (Windows 11)
+Clipboard Pins Panel v4.3.1 (Windows 11)
 ========================================
 
 Cach dung tren may khac (1 click, quyen Admin cao nhat):
@@ -7,7 +7,7 @@ Cach dung tren may khac (1 click, quyen Admin cao nhat):
    App se tu dang ky chay cung Windows o quyen Highest (khong hoi UAC lai) va khoi dong ngay.
 3. Neu chi muon mo tam khong cai autostart: bam dup "start_panel.bat" hoac "ClipboardPinsPanel.exe".
 
-Phim tat & Tinh nang moi v4.3.0:
+Phim tat & Tinh nang moi v4.3.1:
 - Win + Shift + Z: Mo nhanh bang Clipboard (mac dinh tab Gan day).
   Co the doi phim tat tuy y: Chuot phai icon khay -> "Doi phim tat mo nhanh...".
 - Win + V -> P: Dong Win+V goc va mo bang Da ghim.

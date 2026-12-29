@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -7,8 +8,11 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -28,16 +32,16 @@ using DrawingPoint = System.Drawing.Point;
 using DrawingSize = System.Drawing.Size;
 
 [assembly: AssemblyTitle("Clipboard Pins Panel")]
-[assembly: AssemblyDescription("Windows 11 Win+V style Clipboard Pins & History panel (Win+V -> P / Win+Alt+V)")]
+[assembly: AssemblyDescription("Windows 11 Fluent Clipboard History & Pins panel (Win+Shift+Z / Win+V -> P)")]
 [assembly: AssemblyProduct("Clipboard Pins Panel")]
-[assembly: AssemblyVersion("4.2.1.0")]
-[assembly: AssemblyFileVersion("4.2.1.0")]
+[assembly: AssemblyVersion("4.3.0.0")]
+[assembly: AssemblyFileVersion("4.3.0.0")]
 
 namespace ClipboardPinsPanel
 {
     static class AppInfo
     {
-        public const string Version = "4.2.1";
+        public const string Version = "4.3.0";
         public const string DisplayName = "Clipboard Pins Panel";
         public const string MutexName = "Local\\ClipboardPinsPanel_SingleInstance_v4";
         public const string AutoStartTaskName = "ClipboardPinsPanel_AutoStart";
@@ -169,6 +173,13 @@ namespace ClipboardPinsPanel
 
     sealed class AppSettings
     {
+        public const int MOD_ALT = 1;
+        public const int MOD_CTRL = 2;
+        public const int MOD_SHIFT = 4;
+        public const int MOD_WIN = 8;
+        public const int DEFAULT_HOTKEY_MODS = MOD_WIN | MOD_SHIFT;
+        public const int DEFAULT_HOTKEY_VK = 0x5A; // 'Z'
+
         public TriggerMode Mode = TriggerMode.WinVThenP;
         public bool KeepOpen = false;
         public bool HasCustomPos = false;
@@ -178,6 +189,11 @@ namespace ClipboardPinsPanel
         public MouseTriggerAnchor MouseAnchor = MouseTriggerAnchor.RightEdge;
         public bool EdgeTabHoverOpen = false;
         public bool HideInFullscreen = true;
+        public PanelTab DefaultTab = PanelTab.Recent;
+        public int MaxHistory = 300;
+        public int HotkeyMods = DEFAULT_HOTKEY_MODS;
+        public int HotkeyVk = DEFAULT_HOTKEY_VK;
+        public bool AutoConvertHtmlImages = true;
 
         private static string SettingsPath
         {
@@ -188,6 +204,57 @@ namespace ClipboardPinsPanel
                     "ClipboardPinsPanel");
                 return Path.Combine(dir, "settings.ini");
             }
+        }
+
+        public string FormatHotkey()
+        {
+            return FormatHotkey(HotkeyMods, HotkeyVk);
+        }
+
+        public static string FormatHotkey(int mods, int vk)
+        {
+            var parts = new List<string>();
+            if ((mods & MOD_WIN) != 0) parts.Add("Win");
+            if ((mods & MOD_CTRL) != 0) parts.Add("Ctrl");
+            if ((mods & MOD_ALT) != 0) parts.Add("Alt");
+            if ((mods & MOD_SHIFT) != 0) parts.Add("Shift");
+            parts.Add(FormatVkName(vk));
+            return string.Join("+", parts.ToArray());
+        }
+
+        public static string FormatVkName(int vk)
+        {
+            if (vk >= 0x41 && vk <= 0x5A) return ((char)vk).ToString();
+            if (vk >= 0x30 && vk <= 0x39) return ((char)vk).ToString();
+            if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);
+            if (vk == 0x20) return "Space";
+            if (vk == 0xC0) return "`";
+            if (vk == 0xBD) return "-";
+            if (vk == 0xBB) return "=";
+            if (vk == 0xDB) return "[";
+            if (vk == 0xDD) return "]";
+            if (vk == 0xBA) return ";";
+            if (vk == 0xDE) return "'";
+            if (vk == 0xBC) return ",";
+            if (vk == 0xBE) return ".";
+            if (vk == 0xBF) return "/";
+            if (vk == 0x2D) return "Insert";
+            if (vk == 0x24) return "Home";
+            if (vk == 0x23) return "End";
+            if (vk == 0x21) return "PgUp";
+            if (vk == 0x22) return "PgDn";
+            try { return ((Keys)vk).ToString(); } catch { return "0x" + vk.ToString("X"); }
+        }
+
+        public bool MatchesHotkey(int vk, bool winDown, bool ctrlDown, bool altDown, bool shiftDown)
+        {
+            if (HotkeyVk <= 0 || HotkeyMods <= 0) return false;
+            if (vk != HotkeyVk) return false;
+            bool needWin = (HotkeyMods & MOD_WIN) != 0;
+            bool needCtrl = (HotkeyMods & MOD_CTRL) != 0;
+            bool needAlt = (HotkeyMods & MOD_ALT) != 0;
+            bool needShift = (HotkeyMods & MOD_SHIFT) != 0;
+            return winDown == needWin && ctrlDown == needCtrl && altDown == needAlt && shiftDown == needShift;
         }
 
         public static AppSettings Load()
@@ -215,6 +282,11 @@ namespace ClipboardPinsPanel
                     else if (k == "mouse_anchor" && int.TryParse(v, out iv) && iv >= 0 && iv <= 3) s.MouseAnchor = (MouseTriggerAnchor)iv;
                     else if (k == "edge_hover_open" && bool.TryParse(v, out bv)) s.EdgeTabHoverOpen = bv;
                     else if (k == "hide_fullscreen" && bool.TryParse(v, out bv)) s.HideInFullscreen = bv;
+                    else if (k == "default_tab" && int.TryParse(v, out iv) && (iv == 0 || iv == 1)) s.DefaultTab = (PanelTab)iv;
+                    else if (k == "max_history" && int.TryParse(v, out iv)) s.MaxHistory = Math.Max(50, Math.Min(1000, iv));
+                    else if (k == "hotkey_mods" && int.TryParse(v, out iv) && iv > 0 && iv <= 15) s.HotkeyMods = iv;
+                    else if (k == "hotkey_vk" && int.TryParse(v, out iv) && iv > 0 && iv < 255) s.HotkeyVk = iv;
+                    else if (k == "auto_html_img" && bool.TryParse(v, out bv)) s.AutoConvertHtmlImages = bv;
                 }
             }
             catch (Exception ex) { Logger.Log("Settings Load error: " + ex.Message); }
@@ -237,6 +309,11 @@ namespace ClipboardPinsPanel
                 sb.AppendLine("mouse_anchor=" + (int)MouseAnchor);
                 sb.AppendLine("edge_hover_open=" + EdgeTabHoverOpen);
                 sb.AppendLine("hide_fullscreen=" + HideInFullscreen);
+                sb.AppendLine("default_tab=" + (int)DefaultTab);
+                sb.AppendLine("max_history=" + MaxHistory);
+                sb.AppendLine("hotkey_mods=" + HotkeyMods);
+                sb.AppendLine("hotkey_vk=" + HotkeyVk);
+                sb.AppendLine("auto_html_img=" + AutoConvertHtmlImages);
                 File.WriteAllText(SettingsPath, sb.ToString(), Encoding.UTF8);
             }
             catch (Exception ex) { Logger.Log("Settings Save error: " + ex.Message); }
@@ -508,14 +585,26 @@ namespace ClipboardPinsPanel
     sealed class ClipEntry
     {
         public string Id;
+        public string ContentHash;
         public bool IsPinned;
         public bool IsLocalPin;
+        public bool FromLocalHistory;
         public DateTimeOffset Timestamp;
         public string Preview;
         public string FullText;
         public string SearchText;
         public string KindTag;
+        public string ShortExtSummary;
+        public string SourceApp;
         public string FirstUrl;
+        public string[] FilePaths;
+        public int ImageCount;
+        public bool IsImageStack;
+        public bool IsHtmlImage;
+        public int HtmlFetchState; // 0=none, 1=loading, 2=ok, 3=auth_required, 4=error
+        public string HtmlPath;
+        public string FullImagePath;
+        public string ThumbPath;
         public Bitmap Thumbnail;
         public WinRTHistoryItem RawItem;
     }
@@ -931,6 +1020,1010 @@ namespace ClipboardPinsPanel
         }
     }
 
+    static class ClipClassifier
+    {
+        private static readonly HashSet<string> ImageExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".jfif", ".ico"
+        };
+        private static readonly HashSet<string> VideoExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".m4v"
+        };
+        private static readonly HashSet<string> AudioExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".wma"
+        };
+        private static readonly HashSet<string> ArchiveExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2"
+        };
+        private static readonly HashSet<string> CodeExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".cs", ".js", ".ts", ".jsx", ".tsx", ".py", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h",
+            ".html", ".htm", ".css", ".scss", ".sql", ".ps1", ".bat", ".cmd", ".sh", ".xml", ".yaml", ".yml", ".ini", ".toml"
+        };
+
+        public static bool IsImageFile(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string ext = "";
+            try { ext = Path.GetExtension(path); } catch { return false; }
+            return ImageExts.Contains(ext);
+        }
+
+        public static string GetSingleFileTag(string path)
+        {
+            string ext = "";
+            try { ext = (Path.GetExtension(path) ?? "").ToLowerInvariant(); } catch { }
+            if (ImageExts.Contains(ext)) return "IMG";
+            if (ext == ".pdf") return "PDF";
+            if (ext == ".docx") return "DOCX";
+            if (ext == ".doc") return "DOC";
+            if (ext == ".xlsx") return "XLSX";
+            if (ext == ".xls") return "XLS";
+            if (ext == ".csv") return "CSV";
+            if (ext == ".pptx") return "PPTX";
+            if (ext == ".ppt") return "PPT";
+            if (ext == ".md" || ext == ".markdown") return "MD";
+            if (ext == ".txt" || ext == ".log" || ext == ".rtf") return "TXT";
+            if (ext == ".json") return "JSON";
+            if (ArchiveExts.Contains(ext)) return ext.TrimStart('.').ToUpperInvariant();
+            if (VideoExts.Contains(ext)) return "VID";
+            if (AudioExts.Contains(ext)) return "AUD";
+            if (CodeExts.Contains(ext)) return "CODE";
+            return "FILES";
+        }
+
+        public static void ClassifyFileList(string[] paths, out string kindTag, out string shortSummary, out bool isImageStack, out int imageCount, out string firstImagePath)
+        {
+            kindTag = "FILES";
+            shortSummary = "";
+            isImageStack = false;
+            imageCount = 0;
+            firstImagePath = null;
+            if (paths == null || paths.Length == 0) return;
+
+            var tagCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var tagOrder = new List<string>();
+            for (int i = 0; i < paths.Length; i++)
+            {
+                string p = paths[i];
+                string t = GetSingleFileTag(p);
+                if (t == "IMG")
+                {
+                    imageCount++;
+                    if (firstImagePath == null) firstImagePath = p;
+                }
+                if (!tagCounts.ContainsKey(t))
+                {
+                    tagCounts[t] = 1;
+                    tagOrder.Add(t);
+                }
+                else
+                {
+                    tagCounts[t] = tagCounts[t] + 1;
+                }
+            }
+
+            if (imageCount > 0 && (imageCount == paths.Length || IsImageFile(paths[0]) || imageCount * 2 >= paths.Length))
+            {
+                isImageStack = true;
+                kindTag = "IMG";
+            }
+            else if (tagOrder.Count > 0)
+            {
+                string bestTag = tagOrder[0];
+                int bestCount = tagCounts[bestTag];
+                for (int i = 1; i < tagOrder.Count; i++)
+                {
+                    string tk = tagOrder[i];
+                    if (tagCounts[tk] > bestCount)
+                    {
+                        bestTag = tk;
+                        bestCount = tagCounts[tk];
+                    }
+                }
+                kindTag = bestTag;
+            }
+
+            if (tagOrder.Count > 1)
+            {
+                var topTags = tagOrder.Take(3).ToArray();
+                shortSummary = string.Join(" · ", topTags) + (tagOrder.Count > 3 ? "…" : "");
+            }
+        }
+
+        public static string ClassifyText(string text, bool hasHtml, out string firstUrl)
+        {
+            firstUrl = UrlHelper.ExtractFirstUrl(text);
+            if (firstUrl != null && UrlHelper.IsPureUrl(text, firstUrl)) return "LINK";
+            if (string.IsNullOrEmpty(text)) return hasHtml ? "HTML" : "TEXT";
+
+            string t = text.Trim();
+            if (t.Length >= 2)
+            {
+                char c0 = t[0];
+                char c1 = t[t.Length - 1];
+                if (((c0 == '{' && c1 == '}') || (c0 == '[' && c1 == ']')) && t.IndexOf(':') > 0 && t.IndexOf('"') >= 0)
+                    return "JSON";
+            }
+
+            int mdScore = 0;
+            if (Regex.IsMatch(t, @"(?m)^#{1,6}\s+\S")) mdScore += 2;
+            if (t.IndexOf("```", StringComparison.Ordinal) >= 0) mdScore += 2;
+            if (Regex.IsMatch(t, @"\[[^\]\r\n]{1,80}\]\(https?://[^\)\s]+\)")) mdScore += 2;
+            if (Regex.IsMatch(t, @"(?m)^[-*+]\s+\[[ xX]\]\s+")) mdScore += 2;
+            if (Regex.IsMatch(t, @"(?m)^\|.+\|\s*$\r?\n^\|[\s:|-]+\|", RegexOptions.Multiline)) mdScore += 2;
+            if (Regex.IsMatch(t, @"\*\*[^*\r\n]{2,60}\*\*")) mdScore += 1;
+            if (mdScore >= 2) return "MD";
+
+            int codeScore = 0;
+            if (Regex.IsMatch(t, @"(?m)^\s*(using |import |from .+ import |package |#include |namespace |public |private |function |def |class |const |let |var |SELECT |INSERT |UPDATE |DELETE )"))
+                codeScore += 2;
+            if (t.IndexOf("=>", StringComparison.Ordinal) >= 0 || t.IndexOf(";\n", StringComparison.Ordinal) >= 0 || t.IndexOf(";\r\n", StringComparison.Ordinal) >= 0)
+                codeScore += 1;
+            if (Regex.IsMatch(t, @"(?m)\{\s*\r?\n[\s\S]{1,400}\r?\n\s*\}")) codeScore += 1;
+            if (codeScore >= 2) return "CODE";
+
+            if (hasHtml) return "HTML";
+            return "TEXT";
+        }
+
+        public static void GetBadgeColors(string kindTag, FluentTheme theme, out Color bg, out Color fg)
+        {
+            string k = (kindTag ?? "").ToUpperInvariant();
+            bool dark = theme.IsDark;
+            if (k == "LINK")
+            {
+                bg = theme.AccentSoft;
+                fg = theme.Accent;
+                return;
+            }
+            if (k == "PDF")
+            {
+                bg = dark ? Color.FromArgb(62, 239, 68, 68) : Color.FromArgb(254, 226, 226);
+                fg = dark ? Color.FromArgb(255, 252, 165, 165) : Color.FromArgb(185, 28, 28);
+                return;
+            }
+            if (k == "DOCX" || k == "DOC")
+            {
+                bg = dark ? Color.FromArgb(62, 59, 130, 246) : Color.FromArgb(219, 234, 254);
+                fg = dark ? Color.FromArgb(255, 147, 197, 253) : Color.FromArgb(29, 78, 216);
+                return;
+            }
+            if (k == "XLSX" || k == "XLS" || k == "CSV")
+            {
+                bg = dark ? Color.FromArgb(62, 34, 197, 94) : Color.FromArgb(220, 252, 231);
+                fg = dark ? Color.FromArgb(255, 134, 239, 172) : Color.FromArgb(21, 128, 61);
+                return;
+            }
+            if (k == "PPTX" || k == "PPT")
+            {
+                bg = dark ? Color.FromArgb(62, 249, 115, 22) : Color.FromArgb(255, 237, 213);
+                fg = dark ? Color.FromArgb(255, 253, 186, 116) : Color.FromArgb(194, 65, 12);
+                return;
+            }
+            if (k == "MD")
+            {
+                bg = dark ? Color.FromArgb(66, 168, 85, 247) : Color.FromArgb(243, 232, 255);
+                fg = dark ? Color.FromArgb(255, 216, 180, 254) : Color.FromArgb(126, 34, 206);
+                return;
+            }
+            if (k == "IMG")
+            {
+                bg = dark ? Color.FromArgb(62, 20, 184, 166) : Color.FromArgb(204, 251, 241);
+                fg = dark ? Color.FromArgb(255, 94, 234, 212) : Color.FromArgb(15, 118, 110);
+                return;
+            }
+            if (k == "JSON" || k == "ZIP" || k == "RAR" || k == "7Z")
+            {
+                bg = dark ? Color.FromArgb(62, 234, 179, 8) : Color.FromArgb(254, 249, 195);
+                fg = dark ? Color.FromArgb(255, 253, 224, 71) : Color.FromArgb(161, 98, 7);
+                return;
+            }
+            if (k == "CODE")
+            {
+                bg = dark ? Color.FromArgb(62, 99, 102, 241) : Color.FromArgb(224, 231, 255);
+                fg = dark ? Color.FromArgb(255, 165, 180, 252) : Color.FromArgb(67, 56, 202);
+                return;
+            }
+            if (k == "VID" || k == "AUD")
+            {
+                bg = dark ? Color.FromArgb(62, 236, 72, 153) : Color.FromArgb(252, 231, 243);
+                fg = dark ? Color.FromArgb(255, 249, 168, 212) : Color.FromArgb(190, 24, 93);
+                return;
+            }
+            bg = theme.ChipBg;
+            fg = theme.TextMuted;
+        }
+
+        public static string GetFriendlyAppName(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            try
+            {
+                string proc = Native.GetWindowProcessName(hwnd) ?? "";
+                string pl = proc.ToLowerInvariant();
+                if (pl.EndsWith(".exe")) pl = pl.Substring(0, pl.Length - 4);
+                string title = "";
+                try
+                {
+                    int len = Native.GetWindowTextLength(hwnd);
+                    if (len > 0 && len < 512)
+                    {
+                        var sb = new StringBuilder(len + 1);
+                        Native.GetWindowText(hwnd, sb, sb.Capacity);
+                        title = sb.ToString();
+                    }
+                }
+                catch { }
+
+                string app = proc;
+                if (pl == "chrome") app = "Chrome";
+                else if (pl == "browser") app = "Cốc Cốc";
+                else if (pl == "msedge") app = "Edge";
+                else if (pl == "firefox") app = "Firefox";
+                else if (pl == "brave") app = "Brave";
+                else if (pl == "opera") app = "Opera";
+                else if (pl == "explorer") app = "Explorer";
+                else if (pl == "winword") app = "Word";
+                else if (pl == "excel") app = "Excel";
+                else if (pl == "powerpnt") app = "PowerPoint";
+                else if (pl == "code") app = "VS Code";
+                else if (pl == "notepad" || pl == "notepad++") app = "Notepad";
+                else if (pl == "telegram") app = "Telegram";
+                else if (pl == "zalo") app = "Zalo";
+                else if (pl == "discord") app = "Discord";
+                else if (pl == "windowsterminal" || pl == "cmd" || pl == "powershell") app = "Terminal";
+                else if (pl == "acrobat" || pl == "acrord32" || pl == "foxitpdfreader" || pl == "sumatrapdf") app = "PDF";
+                else if (pl == "photoshop") app = "Photoshop";
+                else if (pl == "figma") app = "Figma";
+                else if (pl == "canva") app = "Canva";
+                else if (pl == "notion") app = "Notion";
+                else if (pl == "obsidian") app = "Obsidian";
+                else if (pl == "snippingtool" || pl == "screenclippinghost") app = "Snip";
+                else if (app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) app = app.Substring(0, app.Length - 4);
+
+                bool isBrowser = (pl == "chrome" || pl == "browser" || pl == "msedge" || pl == "firefox" || pl == "brave" || pl == "opera");
+                if (isBrowser && !string.IsNullOrEmpty(title))
+                {
+                    string tl = title.ToLowerInvariant();
+                    if (tl.Contains("google docs") || tl.Contains("google tài liệu")) return app + " · Docs";
+                    if (tl.Contains("google sheets") || tl.Contains("google trang tính")) return app + " · Sheets";
+                    if (tl.Contains("google slides")) return app + " · Slides";
+                    if (tl.Contains("canva")) return app + " · Canva";
+                    if (tl.Contains("figma")) return app + " · Figma";
+                    if (tl.Contains("notion")) return app + " · Notion";
+                    if (tl.Contains("github")) return app + " · GitHub";
+                    if (tl.Contains("chatgpt")) return app + " · ChatGPT";
+                    if (tl.Contains("gemini")) return app + " · Gemini";
+                }
+                return app.Length > 22 ? app.Substring(0, 22) : app;
+            }
+            catch { return ""; }
+        }
+
+        public static bool RunSelfTest(out string detail)
+        {
+            string k, s, firstImg;
+            bool isStack;
+            int imgCount;
+            var imgs = new string[23];
+            for (int i = 0; i < 23; i++) imgs[i] = @"C:\pics\img_" + i + ".jpg";
+            ClassifyFileList(imgs, out k, out s, out isStack, out imgCount, out firstImg);
+            bool t1 = (k == "IMG" && isStack && imgCount == 23 && firstImg == imgs[0]);
+
+            var mixed = new string[] { @"C:\a\doc.pdf", @"C:\a\note.docx", @"C:\a\readme.md", @"C:\a\x.txt" };
+            ClassifyFileList(mixed, out k, out s, out isStack, out imgCount, out firstImg);
+            bool t2 = (k == "PDF" && !isStack && s.Contains("PDF") && s.Contains("DOCX"));
+
+            string u;
+            bool t3 = (ClassifyText("# Heading\n\n- [x] done\n[link](https://a.com)", false, out u) == "MD");
+            bool t4 = (ClassifyText("{\"a\":1,\"b\":\"ok\"}", false, out u) == "JSON");
+            bool t5 = (ClassifyText("https://google.com/docs", false, out u) == "LINK");
+            bool t6 = (ClassifyText("public class Foo {\n  return 1;\n}", false, out u) == "CODE");
+            bool t7 = (GetSingleFileTag(@"C:\a\b.pdf") == "PDF" && GetSingleFileTag(@"C:\a\b.docx") == "DOCX" && GetSingleFileTag(@"C:\a\b.md") == "MD" && GetSingleFileTag(@"C:\a\b.txt") == "TXT");
+
+            bool ok = t1 && t2 && t3 && t4 && t5 && t6 && t7;
+            detail = "stack=" + t1 + ",mixed=" + t2 + ",md=" + t3 + ",json=" + t4 + ",link=" + t5 + ",code=" + t6 + ",exts=" + t7;
+            return ok;
+        }
+    }
+
+    static class HtmlImageExtractor
+    {
+        private static readonly Regex ImgSrcRegex = new Regex(
+            @"<img\b[^>]*?\bsrc\s*=\s*(?:""([^""]+)""|'([^']+)'|([^\s>]+))[^>]*>",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        private static readonly Regex TagStripRegex = new Regex(@"<[^>]+>", RegexOptions.Singleline | RegexOptions.Compiled);
+        private static readonly Regex StyleScriptRegex = new Regex(@"<(script|style)\b[^>]*>[\s\S]*?</\1>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex TinyDimRegex = new Regex(@"\b(width|height)\s*=\s*[""']?\s*1\s*[""']?(?!\d)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        static HtmlImageExtractor()
+        {
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls; }
+            catch { }
+        }
+
+        public static string ParseHtmlFragment(string cfHtml)
+        {
+            if (string.IsNullOrEmpty(cfHtml)) return "";
+            try
+            {
+                int sf = ParseHeaderOffset(cfHtml, "StartFragment:");
+                int ef = ParseHeaderOffset(cfHtml, "EndFragment:");
+                if (sf >= 0 && ef > sf)
+                {
+                    byte[] rawBytes = Encoding.UTF8.GetBytes(cfHtml);
+                    if (ef <= rawBytes.Length)
+                        return Encoding.UTF8.GetString(rawBytes, sf, ef - sf);
+                }
+                int idx = cfHtml.IndexOf("<!--StartFragment-->", StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                {
+                    idx += "<!--StartFragment-->".Length;
+                    int end = cfHtml.IndexOf("<!--EndFragment-->", idx, StringComparison.OrdinalIgnoreCase);
+                    if (end > idx) return cfHtml.Substring(idx, end - idx);
+                }
+            }
+            catch { }
+            return cfHtml;
+        }
+
+        private static int ParseHeaderOffset(string cfHtml, string key)
+        {
+            int pos = cfHtml.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+            if (pos < 0 || pos > 512) return -1;
+            int start = pos + key.Length;
+            int end = start;
+            while (end < cfHtml.Length && (cfHtml[end] == ' ' || cfHtml[end] == '\t')) end++;
+            int numStart = end;
+            while (end < cfHtml.Length && char.IsDigit(cfHtml[end])) end++;
+            int val;
+            if (end > numStart && int.TryParse(cfHtml.Substring(numStart, end - numStart), out val)) return val;
+            return -1;
+        }
+
+        public static List<string> ExtractImageSources(string htmlFragment)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(htmlFragment)) return list;
+            foreach (Match m in ImgSrcRegex.Matches(htmlFragment))
+            {
+                string tag = m.Value;
+                if (TinyDimRegex.IsMatch(tag)) continue;
+                string src = m.Groups[1].Success ? m.Groups[1].Value : (m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value);
+                if (string.IsNullOrWhiteSpace(src)) continue;
+                src = DecodeHtmlEntities(src.Trim());
+                if (src.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase)
+                    || src.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                    || src.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!list.Contains(src)) list.Add(src);
+                }
+            }
+            return list;
+        }
+
+        public static bool IsPureImageHtml(string htmlFragment, string plainText)
+        {
+            if (string.IsNullOrEmpty(htmlFragment)) return false;
+            var sources = ExtractImageSources(htmlFragment);
+            if (sources.Count == 0) return false;
+            string cleaned = StyleScriptRegex.Replace(htmlFragment, " ");
+            cleaned = TagStripRegex.Replace(cleaned, " ");
+            cleaned = DecodeHtmlEntities(cleaned).Replace('\u00A0', ' ').Trim();
+            cleaned = Regex.Replace(cleaned, @"\s+", " ");
+            string pt = (plainText ?? "").Trim();
+            if (cleaned.Length <= 28 && pt.Length <= 28) return true;
+            // Google Docs / Canva sometimes put a single image URL or alt text in plainText
+            if (cleaned.Length <= 40 && (pt.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || pt.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                return true;
+            if (htmlFragment.IndexOf("docs-internal-guid", StringComparison.OrdinalIgnoreCase) >= 0 && sources.Count == 1 && cleaned.Length <= 60)
+                return true;
+            return false;
+        }
+
+        public static byte[] TryDecodeDataUri(string dataUri)
+        {
+            if (string.IsNullOrEmpty(dataUri)) return null;
+            int comma = dataUri.IndexOf(',');
+            if (comma <= 0 || comma >= dataUri.Length - 1) return null;
+            string meta = dataUri.Substring(0, comma);
+            if (meta.IndexOf(";base64", StringComparison.OrdinalIgnoreCase) < 0) return null;
+            string b64 = dataUri.Substring(comma + 1).Trim();
+            try { return Convert.FromBase64String(b64); }
+            catch { return null; }
+        }
+
+        public static byte[] DownloadImageBytes(string url, int timeoutMs, out int httpStatus, out string err)
+        {
+            httpStatus = 0;
+            err = "";
+            if (string.IsNullOrEmpty(url)) { err = "empty url"; return null; }
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = Math.Max(2000, timeoutMs);
+                req.ReadWriteTimeout = Math.Max(2000, timeoutMs);
+                req.AllowAutoRedirect = true;
+                req.MaximumAutomaticRedirections = 5;
+                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+                req.Accept = "image/png,image/jpeg,image/gif,image/bmp,image/*;q=0.8,*/*;q=0.5";
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    httpStatus = (int)resp.StatusCode;
+                    long cl = resp.ContentLength;
+                    if (cl > 20L * 1024L * 1024L) { err = "image too large"; return null; }
+                    using (var st = resp.GetResponseStream())
+                    using (var ms = new MemoryStream())
+                    {
+                        byte[] buf = new byte[16384];
+                        int read;
+                        while ((read = st.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, read);
+                            if (ms.Length > 20L * 1024L * 1024L) { err = "image too large"; return null; }
+                        }
+                        return ms.ToArray();
+                    }
+                }
+            }
+            catch (WebException wex)
+            {
+                var hr = wex.Response as HttpWebResponse;
+                if (hr != null)
+                {
+                    httpStatus = (int)hr.StatusCode;
+                    err = "HTTP " + httpStatus;
+                }
+                else
+                {
+                    err = wex.Message;
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return null;
+            }
+        }
+
+        private static string DecodeHtmlEntities(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("&amp;", "&")
+                    .Replace("&lt;", "<")
+                    .Replace("&gt;", ">")
+                    .Replace("&quot;", "\"")
+                    .Replace("&#39;", "'")
+                    .Replace("&apos;", "'")
+                    .Replace("&nbsp;", " ");
+        }
+
+        public static bool RunSelfTest(out string detail)
+        {
+            string b64Png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+            string cf = "Version:0.9\r\n<!--StartFragment--><span id=\"docs-internal-guid-123\"><img src=\"data:image/png;base64," + b64Png + "\" /></span><!--EndFragment-->";
+            string frag = ParseHtmlFragment(cf);
+            var srcs = ExtractImageSources(frag);
+            bool t1 = srcs.Count == 1 && srcs[0].StartsWith("data:image/png;base64,");
+            bool t2 = IsPureImageHtml(frag, "");
+            byte[] decoded = t1 ? TryDecodeDataUri(srcs[0]) : null;
+            bool t3 = decoded != null && decoded.Length > 20;
+
+            string article = "<p>This is a long article paragraph with enough characters to clearly NOT be a single copied image from docs.</p><img src=\"https://example.com/icon.png\" />";
+            bool t4 = !IsPureImageHtml(article, "This is a long article paragraph with enough characters");
+
+            string canva = "<!--StartFragment--><img src=\"https://media.canva.com/v2/image-resize/test.png?sig=abc&amp;exp=123\" width=\"600\" height=\"400\"><!--EndFragment-->";
+            var cSrc = ExtractImageSources(ParseHtmlFragment(canva));
+            bool t5 = cSrc.Count == 1 && cSrc[0].Contains("sig=abc&exp=123") && IsPureImageHtml(ParseHtmlFragment(canva), "");
+
+            bool ok = t1 && t2 && t3 && t4 && t5;
+            detail = "frag=" + t1 + ",pure=" + t2 + ",b64=" + t3 + ",reject_article=" + t4 + ",canva=" + t5;
+            return ok;
+        }
+    }
+
+    sealed class LocalHistoryRecord
+    {
+        public string Id;
+        public string ContentHash;
+        public DateTimeOffset Timestamp;
+        public string KindTag;
+        public string ShortExtSummary;
+        public string SourceApp;
+        public string Preview;
+        public string FullText;
+        public string FirstUrl;
+        public string[] FilePaths;
+        public int ImageCount;
+        public bool IsImageStack;
+        public bool IsHtmlImage;
+        public int HtmlFetchState;
+    }
+
+    sealed class LocalHistoryStore
+    {
+        private readonly object _lock = new object();
+        private readonly string _baseDir;
+        private readonly string _dbPath;
+        private readonly string _filesDir;
+        private readonly List<LocalHistoryRecord> _records = new List<LocalHistoryRecord>();
+        private int _maxItems = 300;
+        private bool _savePending;
+
+        public LocalHistoryStore() : this(GetDefaultDir()) { }
+
+        public LocalHistoryStore(string baseDir)
+        {
+            _baseDir = baseDir;
+            _dbPath = Path.Combine(baseDir, "history.db");
+            _filesDir = Path.Combine(baseDir, "history_files");
+        }
+
+        public static string GetDefaultDir()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "ClipboardPinsPanel");
+        }
+
+        public int MaxItems
+        {
+            get { return _maxItems; }
+            set { _maxItems = Math.Max(50, Math.Min(1000, value)); }
+        }
+
+        public string GetFullImagePath(string id) { return Path.Combine(_filesDir, SafeId(id) + ".png"); }
+        public string GetThumbPath(string id) { return Path.Combine(_filesDir, SafeId(id) + "_t.png"); }
+        public string GetHtmlPath(string id) { return Path.Combine(_filesDir, SafeId(id) + ".html"); }
+
+        private static string SafeId(string id)
+        {
+            var sb = new StringBuilder(id.Length);
+            for (int i = 0; i < id.Length; i++)
+            {
+                char c = id[i];
+                if (char.IsLetterOrDigit(c) || c == '-' || c == '_') sb.Append(c);
+            }
+            return sb.Length > 0 ? sb.ToString() : "item";
+        }
+
+        public static string ComputeHash(string input)
+        {
+            if (input == null) input = "";
+            using (var sha = SHA1.Create())
+            {
+                byte[] b = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
+                return BitConverter.ToString(b).Replace("-", "").Substring(0, 16);
+            }
+        }
+
+        public static string ComputeHash(byte[] data)
+        {
+            if (data == null || data.Length == 0) return "EMPTY";
+            using (var sha = SHA1.Create())
+            {
+                byte[] b = sha.ComputeHash(data);
+                return BitConverter.ToString(b).Replace("-", "").Substring(0, 16);
+            }
+        }
+
+        public void Load()
+        {
+            lock (_lock)
+            {
+                _records.Clear();
+                if (!File.Exists(_dbPath)) return;
+                try
+                {
+                    foreach (var line in File.ReadAllLines(_dbPath, Encoding.UTF8))
+                    {
+                        if (string.IsNullOrWhiteSpace(line)) continue;
+                        var p = line.Split('\t');
+                        if (p.Length < 10) continue;
+                        long ticks;
+                        if (!long.TryParse(p[2], out ticks)) ticks = DateTimeOffset.UtcNow.UtcTicks;
+                        var rec = new LocalHistoryRecord
+                        {
+                            Id = p[0],
+                            ContentHash = p[1],
+                            Timestamp = new DateTimeOffset(ticks, TimeSpan.Zero),
+                            KindTag = FromB64(p[3]),
+                            ShortExtSummary = FromB64(p[4]),
+                            SourceApp = FromB64(p[5]),
+                            Preview = FromB64(p[6]),
+                            FullText = FromB64(p[7]),
+                            FirstUrl = FromB64(p[8])
+                        };
+                        int ic = 0;
+                        if (p.Length >= 11) int.TryParse(p[9], out ic);
+                        rec.ImageCount = ic;
+                        bool isStack = false;
+                        if (p.Length >= 11) bool.TryParse(p[10], out isStack);
+                        rec.IsImageStack = isStack;
+                        bool isHtmlImg = false;
+                        if (p.Length >= 12) bool.TryParse(p[11], out isHtmlImg);
+                        rec.IsHtmlImage = isHtmlImg;
+                        int fs = 0;
+                        if (p.Length >= 13) int.TryParse(p[12], out fs);
+                        rec.HtmlFetchState = fs;
+                        if (p.Length >= 14 && !string.IsNullOrEmpty(p[13]))
+                        {
+                            string joined = FromB64(p[13]);
+                            rec.FilePaths = string.IsNullOrEmpty(joined) ? null : joined.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        }
+                        _records.Add(rec);
+                    }
+                    _records.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                    TrimLocked();
+                }
+                catch (Exception ex) { Logger.Log("LocalHistoryStore Load error: " + ex.Message); }
+            }
+        }
+
+        public List<LocalHistoryRecord> GetSnapshot()
+        {
+            lock (_lock)
+            {
+                return new List<LocalHistoryRecord>(_records);
+            }
+        }
+
+        public LocalHistoryRecord Upsert(LocalHistoryRecord rec, byte[] fullPng, byte[] thumbPng, string htmlFragment, bool saveAsync)
+        {
+            if (rec == null || string.IsNullOrEmpty(rec.Id)) return null;
+            if (rec.FullText != null && rec.FullText.Length > 131072) rec.FullText = rec.FullText.Substring(0, 131072);
+
+            List<string> toDelete = new List<string>();
+            LocalHistoryRecord result;
+            lock (_lock)
+            {
+                int existingIdx = -1;
+                if (!string.IsNullOrEmpty(rec.ContentHash))
+                {
+                    for (int i = 0; i < _records.Count; i++)
+                    {
+                        if (string.Equals(_records[i].ContentHash, rec.ContentHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            existingIdx = i;
+                            break;
+                        }
+                    }
+                }
+                if (existingIdx >= 0)
+                {
+                    var old = _records[existingIdx];
+                    rec.Id = old.Id; // Keep same asset files on disk!
+                    if (string.IsNullOrEmpty(rec.SourceApp)) rec.SourceApp = old.SourceApp;
+                    _records.RemoveAt(existingIdx);
+                }
+                _records.Insert(0, rec);
+                result = rec;
+                var trimmed = TrimLocked();
+                for (int i = 0; i < trimmed.Count; i++) toDelete.Add(trimmed[i]);
+            }
+
+            if (fullPng != null || thumbPng != null || htmlFragment != null || toDelete.Count > 0)
+            {
+                string id = result.Id;
+                Action writeFiles = () =>
+                {
+                    try
+                    {
+                        if (!Directory.Exists(_filesDir)) Directory.CreateDirectory(_filesDir);
+                        if (fullPng != null && fullPng.Length > 0) File.WriteAllBytes(GetFullImagePath(id), fullPng);
+                        if (thumbPng != null && thumbPng.Length > 0) File.WriteAllBytes(GetThumbPath(id), thumbPng);
+                        if (htmlFragment != null) File.WriteAllText(GetHtmlPath(id), htmlFragment, Encoding.UTF8);
+                        for (int i = 0; i < toDelete.Count; i++) DeleteAssets(toDelete[i]);
+                    }
+                    catch (Exception ex) { Logger.Log("History asset write error: " + ex.Message); }
+                };
+                if (saveAsync) Task.Run(writeFiles);
+                else writeFiles();
+            }
+
+            if (saveAsync) ScheduleSave();
+            else SaveNow();
+            return result;
+        }
+
+        public void UpdateHtmlImageResult(string id, int state, byte[] fullPng, byte[] thumbPng, string previewText)
+        {
+            lock (_lock)
+            {
+                for (int i = 0; i < _records.Count; i++)
+                {
+                    if (string.Equals(_records[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _records[i].HtmlFetchState = state;
+                        if (!string.IsNullOrEmpty(previewText)) _records[i].Preview = previewText;
+                        break;
+                    }
+                }
+            }
+            if (fullPng != null || thumbPng != null)
+            {
+                try
+                {
+                    if (!Directory.Exists(_filesDir)) Directory.CreateDirectory(_filesDir);
+                    if (fullPng != null && fullPng.Length > 0) File.WriteAllBytes(GetFullImagePath(id), fullPng);
+                    if (thumbPng != null && thumbPng.Length > 0) File.WriteAllBytes(GetThumbPath(id), thumbPng);
+                }
+                catch { }
+            }
+            ScheduleSave();
+        }
+
+        private List<string> TrimLocked()
+        {
+            var removed = new List<string>();
+            while (_records.Count > _maxItems)
+            {
+                var last = _records[_records.Count - 1];
+                _records.RemoveAt(_records.Count - 1);
+                if (last != null && !string.IsNullOrEmpty(last.Id)) removed.Add(last.Id);
+            }
+            return removed;
+        }
+
+        private void DeleteAssets(string id)
+        {
+            try { string p = GetFullImagePath(id); if (File.Exists(p)) File.Delete(p); } catch { }
+            try { string p = GetThumbPath(id); if (File.Exists(p)) File.Delete(p); } catch { }
+            try { string p = GetHtmlPath(id); if (File.Exists(p)) File.Delete(p); } catch { }
+        }
+
+        private void ScheduleSave()
+        {
+            lock (_lock)
+            {
+                if (_savePending) return;
+                _savePending = true;
+            }
+            Task.Run(() =>
+            {
+                Thread.Sleep(150);
+                lock (_lock) { _savePending = false; }
+                SaveNow();
+            });
+        }
+
+        public void SaveNow()
+        {
+            List<LocalHistoryRecord> snap;
+            lock (_lock) { snap = new List<LocalHistoryRecord>(_records); }
+            string tmp = _dbPath + ".tmp";
+            try
+            {
+                if (!Directory.Exists(_baseDir)) Directory.CreateDirectory(_baseDir);
+                var sb = new StringBuilder(snap.Count * 128);
+                for (int i = 0; i < snap.Count; i++)
+                {
+                    var r = snap[i];
+                    string filesJoined = (r.FilePaths != null && r.FilePaths.Length > 0) ? string.Join("\n", r.FilePaths) : "";
+                    sb.Append(r.Id).Append('\t')
+                      .Append(r.ContentHash ?? "").Append('\t')
+                      .Append(r.Timestamp.UtcTicks).Append('\t')
+                      .Append(ToB64(r.KindTag)).Append('\t')
+                      .Append(ToB64(r.ShortExtSummary)).Append('\t')
+                      .Append(ToB64(r.SourceApp)).Append('\t')
+                      .Append(ToB64(r.Preview)).Append('\t')
+                      .Append(ToB64(r.FullText)).Append('\t')
+                      .Append(ToB64(r.FirstUrl)).Append('\t')
+                      .Append(r.ImageCount).Append('\t')
+                      .Append(r.IsImageStack).Append('\t')
+                      .Append(r.IsHtmlImage).Append('\t')
+                      .Append(r.HtmlFetchState).Append('\t')
+                      .Append(ToB64(filesJoined))
+                      .AppendLine();
+                }
+                File.WriteAllText(tmp, sb.ToString(), Encoding.UTF8);
+                if (File.Exists(_dbPath)) File.Delete(_dbPath);
+                File.Move(tmp, _dbPath);
+            }
+            catch (Exception ex) { Logger.Log("LocalHistoryStore Save error: " + ex.Message); }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        private static string ToB64(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
+        }
+
+        private static string FromB64(string b64)
+        {
+            if (string.IsNullOrEmpty(b64)) return "";
+            try { return Encoding.UTF8.GetString(Convert.FromBase64String(b64)); }
+            catch { return ""; }
+        }
+
+        public static bool RunSelfTest(out string detail)
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "cpp_hist_test_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var st = new LocalHistoryStore(tmpDir) { MaxItems = 300 };
+                var sw = Stopwatch.StartNew();
+                for (int i = 0; i < 310; i++)
+                {
+                    st.Upsert(new LocalHistoryRecord
+                    {
+                        Id = "h" + i,
+                        ContentHash = ComputeHash("text-" + i),
+                        Timestamp = DateTimeOffset.UtcNow.AddSeconds(i),
+                        KindTag = (i % 4 == 0) ? "PDF" : (i % 4 == 1) ? "MD" : "TEXT",
+                        SourceApp = "Chrome",
+                        Preview = "Item " + i,
+                        FullText = "Full content " + i
+                    }, null, null, null, false);
+                }
+                // Dedup test: re-upsert text-150
+                st.Upsert(new LocalHistoryRecord
+                {
+                    Id = "hdup",
+                    ContentHash = ComputeHash("text-150"),
+                    Timestamp = DateTimeOffset.UtcNow.AddSeconds(999),
+                    KindTag = "TEXT",
+                    Preview = "Item 150 updated",
+                    FullText = "Full content 150"
+                }, null, null, null, false);
+                sw.Stop();
+
+                var st2 = new LocalHistoryStore(tmpDir) { MaxItems = 300 };
+                st2.Load();
+                var snap = st2.GetSnapshot();
+                bool ok = snap.Count == 300 && snap[0].ContentHash == ComputeHash("text-150");
+                detail = "count=" + snap.Count + ",topDedup=" + (snap.Count > 0 && snap[0].ContentHash == ComputeHash("text-150")) + ",ms=" + sw.ElapsedMilliseconds;
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                detail = "err=" + ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+    }
+
+    sealed class HotkeyDialog : Form
+    {
+        public int SelectedMods { get; private set; }
+        public int SelectedVk { get; private set; }
+        private readonly Label _lblCombo;
+        private readonly Label _lblHint;
+        private readonly Action<bool> _setCapturing;
+
+        public HotkeyDialog(int currentMods, int currentVk, FluentTheme theme, Action<bool> setCapturing)
+        {
+            SelectedMods = currentMods;
+            SelectedVk = currentVk;
+            _setCapturing = setCapturing;
+
+            Text = "Đổi phím tắt mở nhanh — Clipboard Pins Panel";
+            AutoScaleMode = AutoScaleMode.Dpi;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            KeyPreview = true;
+            BackColor = theme.Surface;
+            ForeColor = theme.TextPrimary;
+            ClientSize = new DrawingSize(400, 190);
+
+            var root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 4,
+                ColumnCount = 1,
+                Padding = new Padding(16)
+            };
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var lblTitle = new Label
+            {
+                Text = "Nhấn tổ hợp phím mới (có ít nhất Win / Ctrl / Alt / Shift + 1 phím):",
+                AutoSize = true,
+                ForeColor = theme.TextPrimary,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+            _lblCombo = new Label
+            {
+                Text = AppSettings.FormatHotkey(SelectedMods, SelectedVk),
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+                BackColor = theme.Card,
+                ForeColor = theme.Accent,
+                BorderStyle = BorderStyle.FixedSingle,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            _lblHint = new Label
+            {
+                Text = "Mẹo: Win+Shift+Z không trùng phím tắt mặc định Windows 11.",
+                AutoSize = true,
+                ForeColor = theme.TextMuted,
+                Margin = new Padding(0, 0, 0, 10)
+            };
+
+            var bar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft,
+                AutoSize = true
+            };
+            var btnSave = new Button { Text = "Lưu", DialogResult = DialogResult.OK, AutoSize = true, BackColor = theme.Accent, ForeColor = theme.IsDark ? Color.Black : Color.White, FlatStyle = FlatStyle.Flat };
+            btnSave.FlatAppearance.BorderSize = 0;
+            var btnReset = new Button { Text = "Mặc định (Win+Shift+Z)", AutoSize = true, BackColor = theme.Card, ForeColor = theme.TextPrimary, FlatStyle = FlatStyle.Flat };
+            btnReset.FlatAppearance.BorderColor = theme.CardBorder;
+            btnReset.Click += (s, e) =>
+            {
+                SelectedMods = AppSettings.DEFAULT_HOTKEY_MODS;
+                SelectedVk = AppSettings.DEFAULT_HOTKEY_VK;
+                _lblCombo.Text = AppSettings.FormatHotkey(SelectedMods, SelectedVk);
+            };
+            var btnCancel = new Button { Text = "Hủy", DialogResult = DialogResult.Cancel, AutoSize = true, BackColor = theme.Card, ForeColor = theme.TextMuted, FlatStyle = FlatStyle.Flat };
+            btnCancel.FlatAppearance.BorderColor = theme.CardBorder;
+
+            bar.Controls.Add(btnSave);
+            bar.Controls.Add(btnCancel);
+            bar.Controls.Add(btnReset);
+
+            root.Controls.Add(lblTitle, 0, 0);
+            root.Controls.Add(_lblCombo, 0, 1);
+            root.Controls.Add(_lblHint, 0, 2);
+            root.Controls.Add(bar, 0, 3);
+            Controls.Add(root);
+
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+        }
+
+        public void ApplyCapturedKey(int mods, int vk)
+        {
+            if (mods <= 0 || vk <= 0) return;
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke((Action)(() =>
+                {
+                    if (IsDisposed) return;
+                    SelectedMods = mods;
+                    SelectedVk = vk;
+                    _lblCombo.Text = AppSettings.FormatHotkey(mods, vk);
+                }));
+            }
+            catch { }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (_setCapturing != null) _setCapturing(true);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_setCapturing != null) _setCapturing(false);
+            base.OnFormClosed(e);
+        }
+    }
+
     static class SelfTestRunner
     {
         public static int Run(bool dumpPreview)
@@ -955,6 +2048,10 @@ namespace ClipboardPinsPanel
                     int diskPinned = app.CountPinnedFoldersOnDisk();
                     int imgCount = app.CountBitmapItems();
 
+                    // Test 0: Verify default startup tab matches settings (Recent by default!)
+                    PanelTab initialTab = app.Panel.ActiveTab;
+                    bool defaultTabOk = (initialTab == app.Settings.DefaultTab) && (app.Settings.DefaultTab == PanelTab.Recent);
+
                     // Test 1: Show latency & visibility
                     var showSw = Stopwatch.StartNew();
                     app.ShowStandaloneForTest();
@@ -962,7 +2059,15 @@ namespace ClipboardPinsPanel
                     Application.DoEvents();
                     bool panelVis = Native.IsWindowVisible(app.Panel.Handle);
 
-                    // Capture pinned preview image
+                    // Capture recent preview image first (default tab!)
+                    var imgSw = Stopwatch.StartNew();
+                    while (imgSw.ElapsedMilliseconds < 400) { Application.DoEvents(); Thread.Sleep(20); }
+                    string recentPng = Path.Combine(Path.GetTempPath(), "clipboard-pins-preview-recent.png");
+                    bool pngRecentOk = SaveFormPreview(app.Panel, recentPng);
+
+                    // Switch to Pinned for pinned preview + scroll/search/nav tests
+                    app.Panel.SetTab(PanelTab.Pinned);
+                    Application.DoEvents();
                     string pinnedPng = Path.Combine(Path.GetTempPath(), "clipboard-pins-preview-pinned.png");
                     bool pngPinnedOk = SaveFormPreview(app.Panel, pinnedPng);
 
@@ -979,12 +2084,6 @@ namespace ClipboardPinsPanel
                     app.Panel.SetTab(PanelTab.Recent);
                     Application.DoEvents();
                     int shownRecent = app.Panel.VisibleItemCount;
-                    // Allow thumbnails to render if present
-                    var imgSw = Stopwatch.StartNew();
-                    while (imgSw.ElapsedMilliseconds < 400) { Application.DoEvents(); Thread.Sleep(20); }
-                    string recentPng = Path.Combine(Path.GetTempPath(), "clipboard-pins-preview-recent.png");
-                    bool pngRecentOk = SaveFormPreview(app.Panel, recentPng);
-
                     app.Panel.SetTab(PanelTab.Pinned);
                     Application.DoEvents();
                     int shownPinned = app.Panel.VisibleItemCount;
@@ -1028,7 +2127,7 @@ namespace ClipboardPinsPanel
                     bool pAfterDisarm = app.ShouldSwallowPForTest(false, false, false, false);
                     bool pGateOk = !pBeforeArm && !pWithCtrl && !pWithAlt && !pWithShift && !pWithWin && pPlainArmed && !pAfterDisarm;
 
-                    // Test 7: Dimensions & hook & hide
+                    // Test 7: Dimensions & hook & hide & v4.3.0 modules
                     Native.RECT rc;
                     Native.GetWindowRect(app.Panel.Handle, out rc);
                     int pw = rc.Right - rc.Left;
@@ -1044,6 +2143,16 @@ namespace ClipboardPinsPanel
                     bool localPinTestOk = LocalPinStore.RunSelfTest(out localPinTestDetail);
                     string pinOrderDetail;
                     bool pinOrderOk = PinOrderStore.RunSelfTest(out pinOrderDetail);
+                    string classifierDetail;
+                    bool classifierOk = ClipClassifier.RunSelfTest(out classifierDetail);
+                    string htmlImgDetail;
+                    bool htmlImgOk = HtmlImageExtractor.RunSelfTest(out htmlImgDetail);
+                    string histStoreDetail;
+                    bool histStoreOk = LocalHistoryStore.RunSelfTest(out histStoreDetail);
+                    var testSettings = new AppSettings();
+                    bool hotkeyOk = (testSettings.FormatHotkey() == "Win+Shift+Z")
+                                    && testSettings.MatchesHotkey(0x5A, true, false, false, true)
+                                    && !testSettings.MatchesHotkey(0x56, true, false, true, false);
                     string edgeTriggerDetail;
                     bool edgeTriggerOk = app.EdgeTrigger.RunSelfTest(out edgeTriggerDetail);
                     bool fsCheckOk = true;
@@ -1059,12 +2168,18 @@ namespace ClipboardPinsPanel
                     Application.DoEvents();
                     bool hiddenFinal = !Native.IsWindowVisible(app.Panel.Handle);
 
-                    allOk = dpiOk && pinsOk && scrollOk && tabOk && searchOk && navOk && pGateOk
-                            && urlTestOk && localPinTestOk && pinOrderOk && edgeTriggerOk && fsCheckOk && rectsTestOk
+                    allOk = defaultTabOk && dpiOk && pinsOk && scrollOk && tabOk && searchOk && navOk && pGateOk
+                            && urlTestOk && localPinTestOk && pinOrderOk && classifierOk && htmlImgOk && histStoreOk && hotkeyOk
+                            && edgeTriggerOk && fsCheckOk && rectsTestOk
                             && sizeOk && hookOk && panelVis && hiddenFinal && pngPinnedOk && pngRecentOk;
 
                     sb.AppendLine("SELF_TEST_RESULT=" + (allOk ? "PASS" : "FAIL"));
                     sb.AppendLine("version=" + AppInfo.Version);
+                    sb.AppendLine("default_tab=" + initialTab + " ok=" + defaultTabOk);
+                    sb.AppendLine("hotkey_test=" + testSettings.FormatHotkey() + " ok=" + hotkeyOk);
+                    sb.AppendLine("classifier_test=" + classifierDetail + " ok=" + classifierOk);
+                    sb.AppendLine("html_img_test=" + htmlImgDetail + " ok=" + htmlImgOk);
+                    sb.AppendLine("history_store_test=" + histStoreDetail + " ok=" + histStoreOk);
                     sb.AppendLine("dpi=" + dpi + " scale=" + scale.ToString("0.00") + " ok=" + dpiOk);
                     sb.AppendLine("theme=" + (app.Panel.Theme.IsDark ? "Dark" : "Light"));
                     sb.AppendLine("panel_size=" + pw + "x" + ph + " ok=" + sizeOk);
@@ -1131,6 +2246,12 @@ namespace ClipboardPinsPanel
         private readonly ClipboardPanelForm _panel;
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _miSummary;
+        private readonly ToolStripMenuItem _miOpenNow;
+        private readonly ToolStripMenuItem _miHotkey;
+        private readonly ToolStripMenuItem _miDefaultRecent;
+        private readonly ToolStripMenuItem _miDefaultPinned;
+        private readonly ToolStripMenuItem _miAutoHtmlImg;
+        private readonly ToolStripMenuItem _miInstallAdmin;
         private readonly ToolStripMenuItem _miModeP;
         private readonly ToolStripMenuItem _miModeParallel;
         private readonly ToolStripMenuItem _miKeepOpen;
@@ -1148,6 +2269,7 @@ namespace ClipboardPinsPanel
 
         private readonly string _pinnedRoot;
         private readonly LocalPinStore _localPins = new LocalPinStore();
+        private readonly LocalHistoryStore _historyStore = new LocalHistoryStore();
         private readonly PinOrderStore _pinOrder = new PinOrderStore();
         private readonly EdgeTriggerForm _edgeTrigger;
         private FileSystemWatcher _pinWatcher;
@@ -1158,13 +2280,19 @@ namespace ClipboardPinsPanel
         private int _topMostTicksLeft;
         private uint _lastHideTick;
         private bool _isFullscreenSuppressed;
+        private bool _clipboardListenerAdded;
+        private uint _ignoreClipboardUntilTick;
+        private bool _isCapturingHotkey;
+        private HotkeyDialog _activeHotkeyDialog;
+        private readonly object _thumbLock = new object();
+        private readonly Dictionary<string, Bitmap> _thumbCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        private readonly LinkedList<string> _thumbLru = new LinkedList<string>();
+        private const int MAX_RAM_THUMBS = 90;
 
         private bool _isLoading;
         private bool _reloadPending;
         private List<ClipEntry> _pinnedItems = new List<ClipEntry>();
         private List<ClipEntry> _recentItems = new List<ClipEntry>();
-        private readonly object _thumbLock = new object();
-        private readonly Dictionary<string, Bitmap> _thumbCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
 
         private IntPtr _kbHook = IntPtr.Zero;
         private IntPtr _mouseHook = IntPtr.Zero;
@@ -1202,8 +2330,11 @@ namespace ClipboardPinsPanel
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Microsoft", "Windows", "Clipboard", "Pinned");
             _localPins.Load();
+            _historyStore.MaxItems = _settings.MaxHistory;
+            _historyStore.Load();
 
             _panel = new ClipboardPanelForm(_settings, OnItemAction, OnTogglePin, OnMovePinTop, OnMovePinBottom, OnOpenUrl, OnToggleMode, OnToggleKeepOpen, OnRefreshClick, OnResetPosition, () => HideAll("close button"));
+            _panel.ResolveThumbnail = ResolveEntryThumbnail;
             var _ = _panel.Handle; // pre-create HWND for 0ms show
             _panel.ApplyThemeAndDpi();
             Native.ShowWindow(_panel.Handle, Native.SW_HIDE);
@@ -1223,9 +2354,17 @@ namespace ClipboardPinsPanel
             _panel.ForegroundChangedSignal += OnForegroundChanged;
             _panel.PositionChanged += OnPanelPositionSaved;
             _panel.RequestPreviewSignal += OnShowFullPreview;
+            _panel.RawHtmlActionSignal += (entry) => OnItemActionEx(entry, true, true);
             _panel.KeyWinVDisarmSignal += (reason) => DisarmWinV(reason);
+            _panel.ClipboardUpdatedSignal += OnClipboardUpdated;
 
             _miSummary = new ToolStripMenuItem("Đang tải Clipboard...") { Enabled = false };
+            _miOpenNow = new ToolStripMenuItem("Mở bảng ngay (" + _settings.FormatHotkey() + ")", null, (s, e) => OnToggleStandalone());
+            _miHotkey = new ToolStripMenuItem("Đổi phím tắt mở nhanh (" + _settings.FormatHotkey() + ")...", null, (s, e) => OnChangeHotkey());
+            _miDefaultRecent = new ToolStripMenuItem("Mở mặc định: Gần đây (Khuyên dùng)", null, (s, e) => SetDefaultTab(PanelTab.Recent));
+            _miDefaultPinned = new ToolStripMenuItem("Mở mặc định: Đã ghim", null, (s, e) => SetDefaultTab(PanelTab.Pinned));
+            _miAutoHtmlImg = new ToolStripMenuItem("Tự chuyển ảnh HTML (Docs/Canva) sang ảnh thật", null, (s, e) => OnToggleAutoHtmlImg());
+            _miInstallAdmin = new ToolStripMenuItem("Cài chạy Admin cao nhất (1-click)", null, (s, e) => OnInstallAdminAutoStart());
             _miModeP = new ToolStripMenuItem("Chế độ: Win+V → nhấn P để mở Pin (Khuyên dùng)", null, (s, e) => SetTriggerMode(TriggerMode.WinVThenP));
             _miModeParallel = new ToolStripMenuItem("Chế độ: Mở song song cùng Win+V", null, (s, e) => SetTriggerMode(TriggerMode.ParallelWithWinV));
             _miKeepOpen = new ToolStripMenuItem("Giữ bảng mở sau khi dán", null, (s, e) => OnToggleKeepOpen());
@@ -1259,8 +2398,13 @@ namespace ClipboardPinsPanel
             menu.Opening += (s, e) => RefreshMenuChecks();
             menu.Items.Add(_miSummary);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("Mở bảng Pin ngay (Win+Alt+V)", null, (s, e) => OnToggleStandalone()));
+            menu.Items.Add(_miOpenNow);
+            menu.Items.Add(_miHotkey);
             menu.Items.Add(mouseMenu);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(_miDefaultRecent);
+            menu.Items.Add(_miDefaultPinned);
+            menu.Items.Add(_miAutoHtmlImg);
             menu.Items.Add(new ToolStripMenuItem("Tải lại ngay", null, (s, e) => ScheduleReload(10)));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_miModeP);
@@ -1269,6 +2413,7 @@ namespace ClipboardPinsPanel
             menu.Items.Add(new ToolStripMenuItem("Đưa về góc trên phải", null, (s, e) => OnResetPosition()));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_miAutoStart);
+            menu.Items.Add(_miInstallAdmin);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("Thoát " + AppInfo.DisplayName + " v" + AppInfo.Version, null, (s, e) => ExitApp()));
 
@@ -1355,6 +2500,15 @@ namespace ClipboardPinsPanel
 
         private void RefreshMenuChecks()
         {
+            string hk = _settings.FormatHotkey();
+            _miOpenNow.Text = "Mở bảng ngay (" + hk + ")";
+            _miHotkey.Text = "Đổi phím tắt mở nhanh (" + hk + ")...";
+            _miDefaultRecent.Checked = (_settings.DefaultTab == PanelTab.Recent);
+            _miDefaultPinned.Checked = (_settings.DefaultTab == PanelTab.Pinned);
+            _miAutoHtmlImg.Checked = _settings.AutoConvertHtmlImages;
+            bool elevated = IsProcessElevated();
+            _miInstallAdmin.Text = elevated ? "Đã chạy Admin cao nhất ✓ (cài tự chạy)" : "Cài chạy Admin cao nhất (1-click)";
+            _miInstallAdmin.Checked = elevated && IsAutoStartEnabled();
             _miModeP.Checked = (_settings.Mode == TriggerMode.WinVThenP);
             _miModeParallel.Checked = (_settings.Mode == TriggerMode.ParallelWithWinV);
             _miKeepOpen.Checked = _settings.KeepOpen;
@@ -1369,6 +2523,91 @@ namespace ClipboardPinsPanel
             _miAnchorLeft.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.LeftEdge);
             _miAnchorTopRight.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.TopRightCorner);
             _miAnchorBottomRight.Checked = (_settings.MouseAnchor == MouseTriggerAnchor.BottomRightCorner);
+        }
+
+        private void SetDefaultTab(PanelTab tab)
+        {
+            _settings.DefaultTab = tab;
+            _settings.Save();
+            _panel.SetTab(tab);
+            RefreshMenuChecks();
+            _panel.ShowToast("Mặc định mở: " + (tab == PanelTab.Recent ? "Gần đây" : "Đã ghim"), false);
+        }
+
+        private void OnToggleAutoHtmlImg()
+        {
+            _settings.AutoConvertHtmlImages = !_settings.AutoConvertHtmlImages;
+            _settings.Save();
+            RefreshMenuChecks();
+            _panel.ShowToast(_settings.AutoConvertHtmlImages ? "Đã bật: Chuyển ảnh HTML sang ảnh thật" : "Đã tắt: Chuyển ảnh HTML", false);
+        }
+
+        private void OnChangeHotkey()
+        {
+            try
+            {
+                using (var dlg = new HotkeyDialog(_settings.HotkeyMods, _settings.HotkeyVk, _panel.Theme, (cap) => { _isCapturingHotkey = cap; }))
+                {
+                    _activeHotkeyDialog = dlg;
+                    if (dlg.ShowDialog() == DialogResult.OK && dlg.SelectedMods > 0 && dlg.SelectedVk > 0)
+                    {
+                        _settings.HotkeyMods = dlg.SelectedMods;
+                        _settings.HotkeyVk = dlg.SelectedVk;
+                        _settings.Save();
+                        RefreshMenuChecks();
+                        _panel.ShowToast("✓ Phím tắt mới: " + _settings.FormatHotkey(), false);
+                        Logger.Log("Hotkey updated -> " + _settings.FormatHotkey());
+                    }
+                    _activeHotkeyDialog = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                _isCapturingHotkey = false;
+                _activeHotkeyDialog = null;
+                Logger.Log("OnChangeHotkey error: " + ex.Message);
+            }
+        }
+
+        public static bool IsProcessElevated()
+        {
+            try
+            {
+                using (var id = WindowsIdentity.GetCurrent())
+                {
+                    var p = new WindowsPrincipal(id);
+                    return p.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        private void OnInstallAdminAutoStart()
+        {
+            try
+            {
+                string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+                string bat = Path.Combine(exeDir, "Install_Admin_AutoStart.bat");
+                if (File.Exists(bat))
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = bat,
+                        WorkingDirectory = exeDir,
+                        Verb = IsProcessElevated() ? "" : "runas",
+                        UseShellExecute = true
+                    };
+                    Process.Start(psi);
+                    _panel.ShowToast("Đang cài quyền Admin cao nhất...", false);
+                    return;
+                }
+                OnToggleAutoStart();
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("InstallAdminAutoStart error: " + ex.Message);
+                _panel.ShowToast("Không mở được bộ cài Admin", true);
+            }
         }
 
         private void SetMouseTriggerMode(MouseTriggerMode mode)
@@ -1639,8 +2878,30 @@ namespace ClipboardPinsPanel
                     bool altDown = IsKeyDown(Native.VK_MENU);
                     bool shiftDown = IsKeyDown(Native.VK_SHIFT);
 
-                    // Standalone direct toggle: Win + Alt + V (never opens native Win+V!)
-                    if (vk == Native.VK_V && winDown && altDown && !ctrlDown && !shiftDown)
+                    // Hotkey capture dialog mode
+                    if (_isCapturingHotkey && _activeHotkeyDialog != null)
+                    {
+                        bool isModOnly = (vk == Native.VK_LWIN || vk == Native.VK_RWIN || vk == Native.VK_CONTROL || vk == Native.VK_LCONTROL || vk == Native.VK_RCONTROL
+                                          || vk == Native.VK_MENU || vk == Native.VK_LMENU || vk == Native.VK_RMENU
+                                          || vk == Native.VK_SHIFT || vk == Native.VK_LSHIFT || vk == Native.VK_RSHIFT);
+                        if (!isModOnly)
+                        {
+                            int mods = 0;
+                            if (altDown) mods |= AppSettings.MOD_ALT;
+                            if (ctrlDown) mods |= AppSettings.MOD_CTRL;
+                            if (shiftDown) mods |= AppSettings.MOD_SHIFT;
+                            if (winDown) mods |= AppSettings.MOD_WIN;
+                            if (mods > 0)
+                            {
+                                _activeHotkeyDialog.ApplyCapturedKey(mods, vk);
+                                return new IntPtr(1);
+                            }
+                        }
+                        return Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+                    }
+
+                    // Standalone direct toggle: configurable macro (default Win + Shift + Z; never opens native Win+V!)
+                    if (_settings.MatchesHotkey(vk, winDown, ctrlDown, altDown, shiftDown))
                     {
                         uint now = unchecked((uint)Environment.TickCount);
                         if (unchecked(now - _lastStandaloneTick) > 180)
@@ -2029,6 +3290,16 @@ namespace ClipboardPinsPanel
         // --- Data Loading ---
         private void SetupWatchers()
         {
+            if (!_testMode)
+            {
+                try
+                {
+                    _clipboardListenerAdded = Native.AddClipboardFormatListener(_panel.Handle);
+                    Logger.Log("AddClipboardFormatListener ok=" + _clipboardListenerAdded);
+                }
+                catch (Exception ex) { Logger.Log("AddClipboardFormatListener error: " + ex.Message); }
+            }
+
             try
             {
                 WinRTClipboard.HistoryChanged += (s, e) => ScheduleReload(300);
@@ -2086,6 +3357,380 @@ namespace ClipboardPinsPanel
             return (Task<T>)mi.Invoke(null, new[] { op });
         }
 
+        private void OnClipboardUpdated()
+        {
+            if (_testMode) return;
+            uint now = unchecked((uint)Environment.TickCount);
+            if ((int)unchecked(_ignoreClipboardUntilTick - now) > 0) return;
+
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == _panel.Handle || _panel.IsPreviewWindow(fg)) return;
+            string sourceApp = ClipClassifier.GetFriendlyAppName(fg);
+
+            try
+            {
+                IDataObject dataObj = Clipboard.GetDataObject();
+                if (dataObj == null) return;
+
+                // 1) File drop list (23 images stack, PDF, DOCX, MD, TXT...)
+                if (dataObj.GetDataPresent(DataFormats.FileDrop))
+                {
+                    var filesObj = dataObj.GetData(DataFormats.FileDrop) as string[];
+                    if (filesObj != null && filesObj.Length > 0)
+                    {
+                        string kindTag, shortSummary, firstImg;
+                        bool isImgStack;
+                        int imgCount;
+                        ClipClassifier.ClassifyFileList(filesObj, out kindTag, out shortSummary, out isImgStack, out imgCount, out firstImg);
+                        string joinedPaths = string.Join(Environment.NewLine, filesObj);
+                        string id = "lh_" + DateTimeOffset.UtcNow.UtcTicks.ToString("X");
+                        string hash = LocalHistoryStore.ComputeHash("FILES:" + joinedPaths);
+                        string preview = isImgStack
+                            ? (filesObj.Length == 1 ? Path.GetFileName(filesObj[0]) : Path.GetFileName(firstImg ?? filesObj[0]) + " (+" + (filesObj.Length - 1) + ")")
+                            : (string.Join(", ", filesObj.Take(3).Select(p => Path.GetFileName(p)).ToArray()) + (filesObj.Length > 3 ? " (+" + (filesObj.Length - 3) + ")" : ""));
+
+                        var rec = new LocalHistoryRecord
+                        {
+                            Id = id,
+                            ContentHash = hash,
+                            Timestamp = DateTimeOffset.UtcNow,
+                            KindTag = kindTag,
+                            ShortExtSummary = shortSummary,
+                            SourceApp = sourceApp,
+                            Preview = preview,
+                            FullText = joinedPaths,
+                            FilePaths = filesObj,
+                            ImageCount = imgCount,
+                            IsImageStack = isImgStack
+                        };
+                        var saved = _historyStore.Upsert(rec, null, null, null, true);
+                        if (saved != null && isImgStack && !string.IsNullOrEmpty(firstImg))
+                        {
+                            string sid = saved.Id;
+                            string imgPath = firstImg;
+                            Task.Run(() => GenerateFileThumbAsync(sid, imgPath));
+                        }
+                        ScheduleReload(100);
+                        return;
+                    }
+                }
+
+                // 2) Direct bitmap image (screenshot, Copy Image, Paint...)
+                if (dataObj.GetDataPresent(DataFormats.Bitmap) || Clipboard.ContainsImage())
+                {
+                    Image img = null;
+                    try { img = Clipboard.GetImage(); } catch { }
+                    if (img != null)
+                    {
+                        using (img)
+                        {
+                            byte[] fullPng = EncodePngBytes(img);
+                            if (fullPng != null && fullPng.Length > 0 && fullPng.Length <= 20 * 1024 * 1024)
+                            {
+                                byte[] thumbPng = EncodeThumbPngBytes(img, 360, 140);
+                                string hash = LocalHistoryStore.ComputeHash(fullPng);
+                                string id = "lh_" + DateTimeOffset.UtcNow.UtcTicks.ToString("X");
+                                var rec = new LocalHistoryRecord
+                                {
+                                    Id = id,
+                                    ContentHash = hash,
+                                    Timestamp = DateTimeOffset.UtcNow,
+                                    KindTag = "IMG",
+                                    SourceApp = sourceApp,
+                                    Preview = img.Width + "×" + img.Height + " px"
+                                };
+                                var saved = _historyStore.Upsert(rec, fullPng, thumbPng, null, true);
+                                if (saved != null && thumbPng != null)
+                                {
+                                    try
+                                    {
+                                        using (var ms = new MemoryStream(thumbPng))
+                                        {
+                                            var bm = new Bitmap(Image.FromStream(ms));
+                                            PutThumbInCache(saved.Id, bm);
+                                        }
+                                    }
+                                    catch { }
+                                }
+                                ScheduleReload(80);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // 3) Check HTML Format for Google Docs / Canva / web images ("no preview available" fix!)
+                string cfHtml = null;
+                if (dataObj.GetDataPresent(DataFormats.Html))
+                {
+                    try { cfHtml = dataObj.GetData(DataFormats.Html) as string; } catch { }
+                }
+                string plainText = "";
+                if (dataObj.GetDataPresent(DataFormats.UnicodeText))
+                {
+                    try { plainText = dataObj.GetData(DataFormats.UnicodeText) as string ?? ""; } catch { }
+                }
+                else if (dataObj.GetDataPresent(DataFormats.Text))
+                {
+                    try { plainText = dataObj.GetData(DataFormats.Text) as string ?? ""; } catch { }
+                }
+
+                if (_settings.AutoConvertHtmlImages && !string.IsNullOrEmpty(cfHtml))
+                {
+                    string frag = HtmlImageExtractor.ParseHtmlFragment(cfHtml);
+                    if (HtmlImageExtractor.IsPureImageHtml(frag, plainText))
+                    {
+                        var srcs = HtmlImageExtractor.ExtractImageSources(frag);
+                        if (srcs.Count > 0)
+                        {
+                            string src = srcs[0];
+                            string hash = LocalHistoryStore.ComputeHash("HTMLIMG:" + src);
+                            string id = "lh_" + DateTimeOffset.UtcNow.UtcTicks.ToString("X");
+                            bool isDataUri = src.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase);
+
+                            var rec = new LocalHistoryRecord
+                            {
+                                Id = id,
+                                ContentHash = hash,
+                                Timestamp = DateTimeOffset.UtcNow,
+                                KindTag = "IMG",
+                                ShortExtSummary = "HTML",
+                                SourceApp = sourceApp,
+                                Preview = isDataUri ? "Đang giải mã ảnh..." : "Đang tải ảnh từ " + (string.IsNullOrEmpty(sourceApp) ? "web" : sourceApp) + "...",
+                                FullText = isDataUri ? "" : src,
+                                FirstUrl = isDataUri ? null : src,
+                                IsHtmlImage = true,
+                                HtmlFetchState = 1
+                            };
+                            var saved = _historyStore.Upsert(rec, null, null, cfHtml, true);
+                            if (saved != null)
+                            {
+                                string sid = saved.Id;
+                                string sSrc = src;
+                                Task.Run(() => ProcessHtmlImageAsync(sid, sSrc));
+                            }
+                            ScheduleReload(60);
+                            return;
+                        }
+                    }
+                }
+
+                // 4) Plain / Rich text (LINK, JSON, MD, CODE, HTML, TEXT)
+                if (!string.IsNullOrEmpty(plainText))
+                {
+                    string firstUrl;
+                    string kind = ClipClassifier.ClassifyText(plainText, !string.IsNullOrEmpty(cfHtml), out firstUrl);
+                    string hash = LocalHistoryStore.ComputeHash("TXT:" + plainText);
+                    string id = "lh_" + DateTimeOffset.UtcNow.UtcTicks.ToString("X");
+                    var rec = new LocalHistoryRecord
+                    {
+                        Id = id,
+                        ContentHash = hash,
+                        Timestamp = DateTimeOffset.UtcNow,
+                        KindTag = kind,
+                        SourceApp = sourceApp,
+                        Preview = MakePreview(plainText),
+                        FullText = plainText,
+                        FirstUrl = firstUrl
+                    };
+                    _historyStore.Upsert(rec, null, null, !string.IsNullOrEmpty(cfHtml) ? cfHtml : null, true);
+                    ScheduleReload(80);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log("OnClipboardUpdated error: " + ex.Message);
+            }
+        }
+
+        private void GenerateFileThumbAsync(string id, string filePath)
+        {
+            try
+            {
+                if (!File.Exists(filePath)) return;
+                byte[] bytes = File.ReadAllBytes(filePath);
+                if (bytes.Length == 0 || bytes.Length > 25 * 1024 * 1024) return;
+                using (var ms = new MemoryStream(bytes))
+                using (var full = Image.FromStream(ms))
+                {
+                    byte[] thumbPng = EncodeThumbPngBytes(full, 360, 140);
+                    if (thumbPng != null)
+                    {
+                        string tp = _historyStore.GetThumbPath(id);
+                        string dir = Path.GetDirectoryName(tp);
+                        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                        File.WriteAllBytes(tp, thumbPng);
+                        using (var tms = new MemoryStream(thumbPng))
+                        {
+                            var bm = new Bitmap(Image.FromStream(tms));
+                            PutThumbInCache(id, bm);
+                        }
+                        ScheduleReload(60);
+                    }
+                }
+            }
+            catch (Exception ex) { Logger.Log("GenerateFileThumbAsync failed: " + ex.Message); }
+        }
+
+        private void ProcessHtmlImageAsync(string id, string src)
+        {
+            try
+            {
+                byte[] rawBytes = null;
+                int httpStatus = 0;
+                string err = "";
+                if (src.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawBytes = HtmlImageExtractor.TryDecodeDataUri(src);
+                    if (rawBytes == null) err = "decode base64 failed";
+                }
+                else
+                {
+                    rawBytes = HtmlImageExtractor.DownloadImageBytes(src, 8000, out httpStatus, out err);
+                }
+
+                if (rawBytes == null || rawBytes.Length == 0)
+                {
+                    bool auth = (httpStatus == 401 || httpStatus == 403);
+                    _historyStore.UpdateHtmlImageResult(id, auth ? 3 : 4, null, null,
+                        auth ? "Ảnh cần quyền đăng nhập trình duyệt (HTTP " + httpStatus + ")" : "Không tải được ảnh (" + err + ")");
+                    Logger.Log("HTML image fetch failed id=" + id + " status=" + httpStatus + " err=" + err);
+                    ScheduleReload(80);
+                    return;
+                }
+
+                using (var ms = new MemoryStream(rawBytes))
+                using (var full = Image.FromStream(ms))
+                {
+                    byte[] fullPng = EncodePngBytes(full);
+                    byte[] thumbPng = EncodeThumbPngBytes(full, 360, 140);
+                    _historyStore.UpdateHtmlImageResult(id, 2, fullPng, thumbPng, full.Width + "×" + full.Height + " px (đã chuyển ảnh thật)");
+                    if (thumbPng != null)
+                    {
+                        using (var tms = new MemoryStream(thumbPng))
+                        {
+                            var bm = new Bitmap(Image.FromStream(tms));
+                            PutThumbInCache(id, bm);
+                        }
+                    }
+                    Logger.Log("HTML image converted OK id=" + id + " " + full.Width + "x" + full.Height);
+                }
+                ScheduleReload(60);
+            }
+            catch (Exception ex)
+            {
+                _historyStore.UpdateHtmlImageResult(id, 4, null, null, "Định dạng ảnh chưa hỗ trợ (" + ex.Message + ")");
+                Logger.Log("ProcessHtmlImageAsync error: " + ex.Message);
+                ScheduleReload(80);
+            }
+        }
+
+        private static byte[] EncodePngBytes(Image img)
+        {
+            if (img == null) return null;
+            try
+            {
+                using (var ms = new MemoryStream())
+                {
+                    img.Save(ms, ImageFormat.Png);
+                    return ms.ToArray();
+                }
+            }
+            catch { return null; }
+        }
+
+        private static byte[] EncodeThumbPngBytes(Image full, int maxW, int maxH)
+        {
+            if (full == null) return null;
+            try
+            {
+                double ratio = Math.Min((double)maxW / Math.Max(1, full.Width), (double)maxH / Math.Max(1, full.Height));
+                if (ratio > 1.0) ratio = 1.0;
+                int tw = Math.Max(16, (int)Math.Round(full.Width * ratio));
+                int th = Math.Max(16, (int)Math.Round(full.Height * ratio));
+                using (var thumb = new Bitmap(tw, th, PixelFormat.Format32bppArgb))
+                {
+                    using (var g = Graphics.FromImage(thumb))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(full, 0, 0, tw, th);
+                    }
+                    using (var ms = new MemoryStream())
+                    {
+                        thumb.Save(ms, ImageFormat.Png);
+                        return ms.ToArray();
+                    }
+                }
+            }
+            catch { return null; }
+        }
+
+        private void PutThumbInCache(string id, Bitmap bm)
+        {
+            if (string.IsNullOrEmpty(id) || bm == null) return;
+            lock (_thumbLock)
+            {
+                Bitmap prev;
+                if (_thumbCache.TryGetValue(id, out prev))
+                {
+                    if (prev != null && !object.ReferenceEquals(prev, bm)) prev.Dispose();
+                    _thumbCache[id] = bm;
+                    _thumbLru.Remove(id);
+                }
+                else
+                {
+                    _thumbCache[id] = bm;
+                }
+                _thumbLru.AddLast(id);
+                while (_thumbLru.Count > MAX_RAM_THUMBS)
+                {
+                    string oldest = _thumbLru.First.Value;
+                    _thumbLru.RemoveFirst();
+                    Bitmap oldBm;
+                    if (_thumbCache.TryGetValue(oldest, out oldBm))
+                    {
+                        if (oldBm != null) oldBm.Dispose();
+                        _thumbCache.Remove(oldest);
+                    }
+                }
+            }
+        }
+
+        private Bitmap ResolveEntryThumbnail(ClipEntry entry)
+        {
+            if (entry == null) return null;
+            if (entry.Thumbnail != null) return entry.Thumbnail;
+            lock (_thumbLock)
+            {
+                Bitmap cached;
+                if (_thumbCache.TryGetValue(entry.Id, out cached) && cached != null)
+                {
+                    entry.Thumbnail = cached;
+                    return cached;
+                }
+            }
+            string tp = entry.ThumbPath;
+            if (!string.IsNullOrEmpty(tp) && File.Exists(tp))
+            {
+                try
+                {
+                    byte[] bytes = File.ReadAllBytes(tp);
+                    using (var ms = new MemoryStream(bytes))
+                    using (var tmp = Image.FromStream(ms))
+                    {
+                        var copy = new Bitmap(tmp);
+                        PutThumbInCache(entry.Id, copy);
+                        entry.Thumbnail = copy;
+                        return copy;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
         private async void BeginLoadItems(bool userTriggered)
         {
             if (_isLoading)
@@ -2104,6 +3749,41 @@ namespace ClipboardPinsPanel
             {
                 var pinnedIds = await Task.Run(() => ReadPinnedGuidSet());
                 var localPinIds = _localPins.GetIdSet();
+                var seenHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var validIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // First include local persistent history (up to MaxHistory=300, instant!)
+                var histSnap = _historyStore.GetSnapshot();
+                var htmlImgTimestamps = new List<DateTimeOffset>();
+                var localTimestamps = new List<DateTimeOffset>();
+                for (int i = 0; i < histSnap.Count; i++)
+                {
+                    var hr = histSnap[i];
+                    var he = BuildEntryFromHistoryRecord(hr);
+                    if (he != null)
+                    {
+                        validIds.Add(he.Id);
+                        if (!string.IsNullOrEmpty(he.ContentHash)) seenHashes.Add(he.ContentHash);
+                        localTimestamps.Add(he.Timestamp);
+                        if (he.IsHtmlImage) htmlImgTimestamps.Add(he.Timestamp);
+                        // Pre-resolve thumbnails for top 24 items so card heights match exact aspect ratio (zero gap!)
+                        if (i < 24 && he.KindTag == "IMG" && he.Thumbnail == null && !string.IsNullOrEmpty(he.ThumbPath))
+                        {
+                            ResolveEntryThumbnail(he);
+                        }
+                        if (localPinIds.Contains(he.Id))
+                        {
+                            he.IsPinned = true;
+                            he.IsLocalPin = true;
+                            pinned.Add(he);
+                        }
+                        else
+                        {
+                            recent.Add(he);
+                        }
+                    }
+                }
+
                 WinRTHistoryItemsResult res = await AwaitOp<WinRTHistoryItemsResult>(WinRTClipboard.GetHistoryItemsAsync());
 
                 // Transient retry if Windows clipboard service was briefly busy
@@ -2116,8 +3796,6 @@ namespace ClipboardPinsPanel
                 if (res != null && res.Status == WinRTHistoryStatus.Success && res.Items != null)
                 {
                     success = true;
-                    var validIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
                     foreach (var item in res.Items)
                     {
                         validIds.Add(item.Id);
@@ -2127,36 +3805,70 @@ namespace ClipboardPinsPanel
                         if (entry != null)
                         {
                             entry.IsLocalPin = isLocalPin;
-                            if (isNativePin || isLocalPin) pinned.Add(entry);
-                            else recent.Add(entry);
-                        }
-                    }
+                            if (isNativePin || isLocalPin)
+                            {
+                                pinned.Add(entry);
+                            }
+                            else
+                            {
+                                // Skip WinRT "Nội dung HTML" ghost duplicate when LocalHistoryStore already captured the HTML image (or exact timestamp item)
+                                bool isHtmlGhost = (entry.KindTag == "HTML" && string.IsNullOrEmpty(entry.FullText));
+                                if (isHtmlGhost)
+                                {
+                                    bool dupHtmlImg = false;
+                                    for (int ti = 0; ti < htmlImgTimestamps.Count; ti++)
+                                    {
+                                        if (Math.Abs((entry.Timestamp - htmlImgTimestamps[ti]).TotalSeconds) <= 4.0)
+                                        {
+                                            dupHtmlImg = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dupHtmlImg)
+                                    {
+                                        for (int ti = 0; ti < localTimestamps.Count; ti++)
+                                        {
+                                            if (Math.Abs((entry.Timestamp - localTimestamps[ti]).TotalSeconds) <= 2.0)
+                                            {
+                                                dupHtmlImg = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (dupHtmlImg) continue;
+                                }
 
-                    // Restore any locally pinned items that rotated out of Windows' recent history
-                    var localRecords = _localPins.GetSnapshot();
-                    for (int i = 0; i < localRecords.Count; i++)
-                    {
-                        var rec = localRecords[i];
-                        if (validIds.Contains(rec.Id) || pinnedIds.Contains(rec.Id)) continue;
-                        validIds.Add(rec.Id);
-                        var restored = BuildEntryFromLocalRecord(rec);
-                        if (restored != null) pinned.Add(restored);
-                    }
-
-                    // Prune stale cached thumbnails (keep live + local pins)
-                    lock (_thumbLock)
-                    {
-                        var stale = _thumbCache.Keys.Where(k => !validIds.Contains(k)).ToList();
-                        foreach (var k in stale)
-                        {
-                            if (_thumbCache[k] != null) _thumbCache[k].Dispose();
-                            _thumbCache.Remove(k);
+                                if (string.IsNullOrEmpty(entry.ContentHash) || !seenHashes.Contains(entry.ContentHash))
+                                {
+                                    if (!string.IsNullOrEmpty(entry.ContentHash)) seenHashes.Add(entry.ContentHash);
+                                    recent.Add(entry);
+                                }
+                            }
                         }
                     }
                 }
                 else
                 {
+                    success = (histSnap.Count > 0);
                     Logger.Log("GetHistoryItemsAsync status=" + (res == null ? "null" : res.Status.ToString()));
+                }
+
+                // Restore any locally pinned items that rotated out of Windows' recent history
+                var localRecords = _localPins.GetSnapshot();
+                for (int i = 0; i < localRecords.Count; i++)
+                {
+                    var rec = localRecords[i];
+                    if (validIds.Contains(rec.Id) || pinnedIds.Contains(rec.Id)) continue;
+                    validIds.Add(rec.Id);
+                    var restored = BuildEntryFromLocalRecord(rec);
+                    if (restored != null) pinned.Add(restored);
+                }
+
+                // Cap recent list to MaxHistory
+                recent.Sort((a, b) => b.Timestamp.CompareTo(a.Timestamp));
+                if (recent.Count > _settings.MaxHistory)
+                {
+                    recent.RemoveRange(_settings.MaxHistory, recent.Count - _settings.MaxHistory);
                 }
             }
             catch (Exception ex)
@@ -2172,11 +3884,11 @@ namespace ClipboardPinsPanel
                 _pinnedItems = pinned;
                 _recentItems = recent;
                 _panel.SetItems(pinned, recent);
-                _miSummary.Text = "Đã ghim: " + pinned.Count + " · Gần đây: " + recent.Count;
-                _tray.Text = "Clipboard Pins (" + pinned.Count + " ghim) · v" + AppInfo.Version;
+                _miSummary.Text = "Gần đây: " + recent.Count + "/" + _settings.MaxHistory + " · Đã ghim: " + pinned.Count;
+                _tray.Text = "Clipboard Pins (" + recent.Count + " gần đây · " + pinned.Count + " ghim) · v" + AppInfo.Version;
                 if (userTriggered)
                 {
-                    _panel.ShowToast("✓ Đã làm mới (" + pinned.Count + " ghim, " + recent.Count + " gần đây)", false);
+                    _panel.ShowToast("✓ Đã làm mới (" + recent.Count + " gần đây, " + pinned.Count + " ghim)", false);
                 }
                 Logger.Log("Loaded items: pinned=" + pinned.Count + " recent=" + recent.Count);
             }
@@ -2188,6 +3900,45 @@ namespace ClipboardPinsPanel
             InitialLoadComplete = true;
             _isLoading = false;
             if (_reloadPending) ScheduleReload(120);
+        }
+
+        private ClipEntry BuildEntryFromHistoryRecord(LocalHistoryRecord rec)
+        {
+            if (rec == null || string.IsNullOrEmpty(rec.Id)) return null;
+            string tp = _historyStore.GetThumbPath(rec.Id);
+            string fp = _historyStore.GetFullImagePath(rec.Id);
+            string hp = _historyStore.GetHtmlPath(rec.Id);
+            Bitmap thumb = null;
+            lock (_thumbLock)
+            {
+                Bitmap existing;
+                if (_thumbCache.TryGetValue(rec.Id, out existing)) thumb = existing;
+            }
+            string search = ((rec.FullText ?? "") + " " + (rec.Preview ?? "") + " " + (rec.KindTag ?? "") + " " + (rec.ShortExtSummary ?? "") + " " + (rec.SourceApp ?? "")).ToLowerInvariant();
+            return new ClipEntry
+            {
+                Id = rec.Id,
+                ContentHash = rec.ContentHash,
+                IsPinned = false,
+                FromLocalHistory = true,
+                Timestamp = rec.Timestamp,
+                KindTag = string.IsNullOrEmpty(rec.KindTag) ? "TEXT" : rec.KindTag,
+                ShortExtSummary = rec.ShortExtSummary,
+                SourceApp = rec.SourceApp,
+                Preview = string.IsNullOrEmpty(rec.Preview) ? MakePreview(rec.FullText) : rec.Preview,
+                FullText = rec.FullText ?? "",
+                SearchText = search,
+                FirstUrl = rec.FirstUrl,
+                FilePaths = rec.FilePaths,
+                ImageCount = rec.ImageCount,
+                IsImageStack = rec.IsImageStack,
+                IsHtmlImage = rec.IsHtmlImage,
+                HtmlFetchState = rec.HtmlFetchState,
+                ThumbPath = File.Exists(tp) ? tp : null,
+                FullImagePath = File.Exists(fp) ? fp : null,
+                HtmlPath = File.Exists(hp) ? hp : null,
+                Thumbnail = thumb
+            };
         }
 
         private HashSet<string> ReadPinnedGuidSet()
@@ -2227,13 +3978,12 @@ namespace ClipboardPinsPanel
                 {
                     string text = await AwaitOp<string>(content.GetTextAsync());
                     entry.FullText = text ?? "";
-                    entry.FirstUrl = UrlHelper.ExtractFirstUrl(entry.FullText);
-                    if (entry.FirstUrl != null && UrlHelper.IsPureUrl(entry.FullText, entry.FirstUrl))
-                        entry.KindTag = "LINK";
-                    else
-                        entry.KindTag = content.Contains(WinRTStandardDataFormats.Html) ? "HTML" : "TEXT";
+                    string firstUrl;
+                    entry.KindTag = ClipClassifier.ClassifyText(entry.FullText, content.Contains(WinRTStandardDataFormats.Html), out firstUrl);
+                    entry.FirstUrl = firstUrl;
+                    entry.ContentHash = LocalHistoryStore.ComputeHash("TXT:" + entry.FullText);
                     entry.Preview = MakePreview(entry.FullText);
-                    entry.SearchText = entry.FullText.ToLowerInvariant();
+                    entry.SearchText = (entry.FullText + " " + entry.KindTag).ToLowerInvariant();
                 }
                 else if (content.Contains(WinRTStandardDataFormats.Bitmap))
                 {
@@ -2245,16 +3995,35 @@ namespace ClipboardPinsPanel
                 else if (content.Contains(WinRTStandardDataFormats.StorageItems))
                 {
                     var files = await AwaitOp<IReadOnlyList<WinRTStorageItem>>(content.GetStorageItemsAsync());
-                    entry.KindTag = "FILES";
                     if (files != null && files.Count > 0)
                     {
-                        var names = files.Take(3).Select(f => f.Name).ToArray();
-                        entry.FullText = string.Join(Environment.NewLine, files.Select(f => f.Path).ToArray());
-                        entry.Preview = string.Join(", ", names) + (files.Count > 3 ? " (+" + (files.Count - 3) + ")" : "");
-                        entry.SearchText = entry.FullText.ToLowerInvariant();
+                        var paths = files.Select(f => f.Path).ToArray();
+                        string kindTag, shortSummary, firstImg;
+                        bool isImgStack;
+                        int imgCount;
+                        ClipClassifier.ClassifyFileList(paths, out kindTag, out shortSummary, out isImgStack, out imgCount, out firstImg);
+                        entry.KindTag = kindTag;
+                        entry.ShortExtSummary = shortSummary;
+                        entry.FilePaths = paths;
+                        entry.ImageCount = imgCount;
+                        entry.IsImageStack = isImgStack;
+                        entry.FullText = string.Join(Environment.NewLine, paths);
+                        entry.ContentHash = LocalHistoryStore.ComputeHash("FILES:" + entry.FullText);
+                        entry.Preview = isImgStack
+                            ? (paths.Length == 1 ? Path.GetFileName(paths[0]) : Path.GetFileName(firstImg ?? paths[0]) + " (+" + (paths.Length - 1) + ")")
+                            : (string.Join(", ", files.Take(3).Select(f => f.Name).ToArray()) + (files.Count > 3 ? " (+" + (files.Count - 3) + ")" : ""));
+                        entry.SearchText = (entry.FullText + " " + entry.KindTag + " " + (entry.ShortExtSummary ?? "")).ToLowerInvariant();
+                        if (isImgStack && !string.IsNullOrEmpty(firstImg))
+                        {
+                            string eid = entry.Id;
+                            string eImg = firstImg;
+                            var bgThumbTask = Task.Run(() => GenerateFileThumbAsync(eid, eImg));
+                            if (bgThumbTask == null) { }
+                        }
                     }
                     else
                     {
+                        entry.KindTag = "FILES";
                         entry.Preview = "Tệp đính kèm";
                         entry.SearchText = "file tep";
                     }
@@ -2390,22 +4159,86 @@ namespace ClipboardPinsPanel
         // --- Actions ---
         private void OnItemAction(ClipEntry entry, bool copyOnly)
         {
+            OnItemActionEx(entry, copyOnly, false);
+        }
+
+        private void OnItemActionEx(ClipEntry entry, bool copyOnly, bool forceRawHtml)
+        {
             if (entry == null) return;
             IntPtr targetHwnd = _lastTargetHwnd;
             bool wasWinVOpen = _winVOpen;
             if (wasWinVOpen) DisarmWinV("item activated");
 
+            _ignoreClipboardUntilTick = unchecked((uint)Environment.TickCount) + 900;
             bool setOk = false;
-            try
+
+            // 1) Optional raw HTML paste (for HTML-origin Google Docs/Canva images)
+            if (forceRawHtml && !string.IsNullOrEmpty(entry.HtmlPath) && File.Exists(entry.HtmlPath))
             {
-                if (entry.RawItem != null)
+                try
+                {
+                    string html = File.ReadAllText(entry.HtmlPath, Encoding.UTF8);
+                    var dobj = new DataObject();
+                    dobj.SetData(DataFormats.Html, html);
+                    if (!string.IsNullOrEmpty(entry.FullText)) dobj.SetText(entry.FullText);
+                    Clipboard.SetDataObject(dobj, true);
+                    setOk = true;
+                }
+                catch (Exception ex) { Logger.Log("Raw HTML paste error: " + ex.Message); }
+            }
+
+            // 2) Full real image (CF_DIB + PNG) so Google Docs / Canva / Screenshots paste ANYWHERE!
+            if (!setOk && entry.KindTag == "IMG" && !entry.IsImageStack && !string.IsNullOrEmpty(entry.FullImagePath) && File.Exists(entry.FullImagePath))
+            {
+                try
+                {
+                    byte[] pngBytes = File.ReadAllBytes(entry.FullImagePath);
+                    using (var ms = new MemoryStream(pngBytes))
+                    using (var img = Image.FromStream(ms))
+                    using (var bmp = new Bitmap(img))
+                    {
+                        var dobj = new DataObject();
+                        dobj.SetImage(bmp);
+                        dobj.SetData("PNG", false, new MemoryStream(pngBytes));
+                        Clipboard.SetDataObject(dobj, true);
+                        setOk = true;
+                    }
+                }
+                catch (Exception ex) { Logger.Log("Full PNG+DIB paste error: " + ex.Message); }
+            }
+
+            // 3) File drop list (preserves all 23 images / mixed PDF+DOCX files!)
+            if (!setOk && entry.FilePaths != null && entry.FilePaths.Length > 0)
+            {
+                try
+                {
+                    var sc = new StringCollection();
+                    for (int i = 0; i < entry.FilePaths.Length; i++)
+                    {
+                        if (File.Exists(entry.FilePaths[i]) || Directory.Exists(entry.FilePaths[i]))
+                            sc.Add(entry.FilePaths[i]);
+                    }
+                    if (sc.Count > 0)
+                    {
+                        Clipboard.SetFileDropList(sc);
+                        setOk = true;
+                    }
+                }
+                catch (Exception ex) { Logger.Log("SetFileDropList error: " + ex.Message); }
+            }
+
+            // 4) WinRT history item fallback
+            if (!setOk && entry.RawItem != null)
+            {
+                try
                 {
                     var st = WinRTClipboard.SetHistoryItemAsContent(entry.RawItem);
                     setOk = (st == WinRTSetStatus.Success);
                 }
+                catch (Exception ex) { Logger.Log("SetHistoryItemAsContent error: " + ex.Message); }
             }
-            catch (Exception ex) { Logger.Log("SetHistoryItemAsContent error: " + ex.Message); }
 
+            // 5) Plain text fallback
             if (!setOk && !string.IsNullOrEmpty(entry.FullText))
             {
                 try { Clipboard.SetText(entry.FullText); setOk = true; }
@@ -2414,7 +4247,7 @@ namespace ClipboardPinsPanel
 
             if (copyOnly)
             {
-                _panel.ShowToast(setOk ? "✓ Đã copy (không dán)" : "Copy thất bại", !setOk);
+                _panel.ShowToast(setOk ? (forceRawHtml ? "✓ Đã copy HTML gốc" : "✓ Đã copy (không dán)") : "Copy thất bại", !setOk);
                 return;
             }
 
@@ -2574,7 +4407,8 @@ namespace ClipboardPinsPanel
             if (entry == null) return;
             _panel.OpenFullPreview(
                 entry,
-                (copyOnly) => OnItemAction(entry, copyOnly),
+                (copyOnly) => OnItemActionEx(entry, copyOnly, false),
+                () => OnItemActionEx(entry, true, true),
                 () => OnOpenUrl(entry),
                 () => OnTogglePin(entry));
         }
@@ -2604,6 +4438,11 @@ namespace ClipboardPinsPanel
                     _pinWatcher.EnableRaisingEvents = false;
                     _pinWatcher.Dispose();
                     _pinWatcher = null;
+                }
+                if (_clipboardListenerAdded)
+                {
+                    try { Native.RemoveClipboardFormatListener(_panel.Handle); } catch { }
+                    _clipboardListenerAdded = false;
                 }
                 if (_kbHook != IntPtr.Zero)
                 {
@@ -2684,6 +4523,8 @@ namespace ClipboardPinsPanel
         public event Action<string> KeyWinVDisarmSignal;
         public event Action<int, int> PositionChanged;
         public event Action<ClipEntry> RequestPreviewSignal;
+        public event Action ClipboardUpdatedSignal;
+        public Func<ClipEntry, Bitmap> ResolveThumbnail;
 
         private readonly AppSettings _settings;
         private readonly Action<ClipEntry, bool> _onItemAction;
@@ -2703,7 +4544,7 @@ namespace ClipboardPinsPanel
         private List<ClipEntry> _pinnedItems = new List<ClipEntry>();
         private List<ClipEntry> _recentItems = new List<ClipEntry>();
         private List<CardLayout> _layouts = new List<CardLayout>();
-        private PanelTab _activeTab = PanelTab.Pinned;
+        private PanelTab _activeTab = PanelTab.Recent;
         private string _searchQuery = "";
         private int _scrollOffset;
         private int _totalContentH;
@@ -2743,6 +4584,7 @@ namespace ClipboardPinsPanel
 
         // Context menu
         private readonly ContextMenuStrip _cardMenu;
+        private readonly ToolStripMenuItem _miMenuRawHtml;
         private readonly ToolStripMenuItem _miMenuOpenUrl;
         private readonly ToolStripMenuItem _miMenuMoveTop;
         private readonly ToolStripMenuItem _miMenuMoveBottom;
@@ -2811,6 +4653,7 @@ namespace ClipboardPinsPanel
             Action onClose)
         {
             _settings = settings;
+            _activeTab = (settings != null) ? settings.DefaultTab : PanelTab.Recent;
             _onItemAction = onItemAction;
             _onTogglePin = onTogglePin;
             _onMovePinTop = onMovePinTop;
@@ -2864,12 +4707,24 @@ namespace ClipboardPinsPanel
             Controls.Add(_searchBox);
 
             _cardMenu = new ContextMenuStrip();
+            _miMenuRawHtml = new ToolStripMenuItem("Dán định dạng gốc (HTML)", null, (s, e) =>
+            {
+                if (_menuEntry != null)
+                {
+                    var h = RequestPreviewSignal;
+                    // Copy raw HTML via OnOpenUrl? No - use a direct event fallback below
+                    var ah = RawHtmlActionSignal;
+                    if (ah != null) ah(_menuEntry);
+                    else if (h != null) h(_menuEntry);
+                }
+            });
             _miMenuOpenUrl = new ToolStripMenuItem("Mở liên kết (URL)", null, (s, e) => { if (_menuEntry != null) _onOpenUrl(_menuEntry); });
             _miMenuMoveTop = new ToolStripMenuItem("↑ Đưa lên đầu danh sách ghim", null, (s, e) => { if (_menuEntry != null) _onMovePinTop(_menuEntry); });
             _miMenuMoveBottom = new ToolStripMenuItem("↓ Đưa xuống cuối danh sách ghim", null, (s, e) => { if (_menuEntry != null) _onMovePinBottom(_menuEntry); });
             _miMenuPin = new ToolStripMenuItem("Ghim mục này", null, (s, e) => { if (_menuEntry != null) _onTogglePin(_menuEntry); });
             _cardMenu.Items.Add(new ToolStripMenuItem("Dán ngay", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, false); }));
             _cardMenu.Items.Add(new ToolStripMenuItem("Chỉ copy (không dán)", null, (s, e) => { if (_menuEntry != null) _onItemAction(_menuEntry, true); }));
+            _cardMenu.Items.Add(_miMenuRawHtml);
             _cardMenu.Items.Add(_miMenuOpenUrl);
             _cardMenu.Items.Add(_miMenuMoveTop);
             _cardMenu.Items.Add(_miMenuMoveBottom);
@@ -2884,6 +4739,8 @@ namespace ClipboardPinsPanel
             }));
             _cardMenu.Opening += (s, e) =>
             {
+                bool hasRawHtml = _menuEntry != null && !string.IsNullOrEmpty(_menuEntry.HtmlPath) && File.Exists(_menuEntry.HtmlPath);
+                _miMenuRawHtml.Visible = hasRawHtml;
                 bool hasUrl = _menuEntry != null && !string.IsNullOrEmpty(_menuEntry.FirstUrl);
                 _miMenuOpenUrl.Visible = hasUrl;
                 int pIdx = (_menuEntry != null && _menuEntry.IsPinned) ? _pinnedItems.IndexOf(_menuEntry) : -1;
@@ -3198,20 +5055,28 @@ namespace ClipboardPinsPanel
             return _previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible && _previewForm.Bounds.Contains(screenPt);
         }
 
-        public void OpenFullPreview(ClipEntry entry, Action<bool> onAction, Action onOpenUrl, Action onTogglePin)
+        public event Action<ClipEntry> RawHtmlActionSignal;
+        public PanelTab ActiveTab { get { return _activeTab; } }
+
+        public void OpenFullPreview(ClipEntry entry, Action<bool> onAction, Action onCopyRawHtml, Action onOpenUrl, Action onTogglePin)
         {
             if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.Close();
 
+            bool isMultiFile = (entry.FilePaths != null && entry.FilePaths.Length > 1);
+            string titleKind = isMultiFile
+                ? (entry.IsImageStack ? (entry.FilePaths.Length + " ảnh") : (entry.FilePaths.Length + " tệp"))
+                : (entry.IsPinned ? "đã ghim" : "gần đây");
+
             var f = new Form
             {
-                Text = "Xem toàn bộ mục " + (entry.IsPinned ? "đã ghim" : "gần đây"),
+                Text = "Xem toàn bộ — " + titleKind + " (" + (entry.KindTag ?? "ITEM") + ")",
                 StartPosition = FormStartPosition.Manual,
                 FormBorderStyle = FormBorderStyle.SizableToolWindow,
                 TopMost = true,
                 BackColor = _theme.Surface,
                 ForeColor = _theme.TextPrimary,
                 AutoScaleMode = AutoScaleMode.Dpi,
-                Size = new DrawingSize(S(460), S(380))
+                Size = new DrawingSize(S(480), S(410))
             };
             var scr = Screen.FromRectangle(Bounds).WorkingArea;
             int px = Left - f.Width - S(8);
@@ -3224,13 +5089,47 @@ namespace ClipboardPinsPanel
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            if (entry.KindTag == "IMG" && entry.Thumbnail != null)
+            Bitmap fullPreviewBmp = null;
+            if (entry.KindTag == "IMG" && !entry.IsImageStack && !string.IsNullOrEmpty(entry.FullImagePath) && File.Exists(entry.FullImagePath))
+            {
+                try
+                {
+                    byte[] raw = File.ReadAllBytes(entry.FullImagePath);
+                    using (var ms = new MemoryStream(raw))
+                    using (var tmp = Image.FromStream(ms))
+                        fullPreviewBmp = new Bitmap(tmp);
+                }
+                catch { fullPreviewBmp = null; }
+            }
+            Image previewImg = fullPreviewBmp ?? entry.Thumbnail ?? (ResolveThumbnail != null ? ResolveThumbnail(entry) : null);
+
+            if (isMultiFile && entry.IsImageStack && previewImg != null)
+            {
+                var split = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
+                split.RowStyles.Add(new RowStyle(SizeType.Percent, 58f));
+                split.RowStyles.Add(new RowStyle(SizeType.Percent, 42f));
+                var pic = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, Image = previewImg, BackColor = _theme.Card };
+                var listText = new StringBuilder();
+                listText.AppendLine("Danh sách " + entry.FilePaths.Length + " tệp trong stack:");
+                for (int i = 0; i < entry.FilePaths.Length; i++)
+                    listText.AppendLine((i + 1) + ". " + entry.FilePaths[i]);
+                var tb = new TextBox
+                {
+                    Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                    WordWrap = false, BorderStyle = BorderStyle.FixedSingle, BackColor = _theme.Card, ForeColor = _theme.TextPrimary,
+                    Font = _metaFont, Text = listText.ToString()
+                };
+                split.Controls.Add(pic, 0, 0);
+                split.Controls.Add(tb, 0, 1);
+                layout.Controls.Add(split, 0, 0);
+            }
+            else if (entry.KindTag == "IMG" && previewImg != null)
             {
                 var pic = new PictureBox
                 {
                     Dock = DockStyle.Fill,
                     SizeMode = PictureBoxSizeMode.Zoom,
-                    Image = entry.Thumbnail,
+                    Image = previewImg,
                     BackColor = _theme.Card
                 };
                 layout.Controls.Add(pic, 0, 0);
@@ -3243,14 +5142,20 @@ namespace ClipboardPinsPanel
                     Multiline = true,
                     ReadOnly = true,
                     ScrollBars = ScrollBars.Vertical,
-                    WordWrap = true,
+                    WordWrap = !isMultiFile,
                     BorderStyle = BorderStyle.FixedSingle,
                     BackColor = _theme.Card,
                     ForeColor = _theme.TextPrimary,
                     Font = _textFont,
-                    Text = entry.FullText ?? entry.Preview
+                    Text = isMultiFile ? string.Join(Environment.NewLine, entry.FilePaths) : (entry.FullText ?? entry.Preview)
                 };
                 layout.Controls.Add(tb, 0, 0);
+            }
+
+            if (fullPreviewBmp != null)
+            {
+                Bitmap captured = fullPreviewBmp;
+                f.FormClosed += (s, e) => { try { captured.Dispose(); } catch { } };
             }
 
             var bar = new FlowLayoutPanel
@@ -3268,6 +5173,13 @@ namespace ClipboardPinsPanel
             btnCopy.Click += (s, e) => { onAction(true); f.Close(); };
             bar.Controls.Add(btnPaste);
             bar.Controls.Add(btnCopy);
+            if (!string.IsNullOrEmpty(entry.HtmlPath) && File.Exists(entry.HtmlPath) && onCopyRawHtml != null)
+            {
+                var btnHtml = new Button { Text = "Copy HTML gốc", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.TextPrimary, FlatStyle = FlatStyle.Flat };
+                btnHtml.FlatAppearance.BorderColor = _theme.CardBorder;
+                btnHtml.Click += (s, e) => { onCopyRawHtml(); f.Close(); };
+                bar.Controls.Add(btnHtml);
+            }
             if (!string.IsNullOrEmpty(entry.FirstUrl) && onOpenUrl != null)
             {
                 var btnUrl = new Button { Text = "Mở liên kết", AutoSize = true, BackColor = _theme.Card, ForeColor = _theme.Accent, FlatStyle = FlatStyle.Flat };
@@ -3329,14 +5241,24 @@ namespace ClipboardPinsPanel
                 foreach (var entry in items)
                 {
                     int bodyH;
-                    if (entry.KindTag == "IMG" && entry.Thumbnail != null)
+                    bool hasImgVisual = (entry.KindTag == "IMG") && (entry.Thumbnail != null || !string.IsNullOrEmpty(entry.ThumbPath));
+                    if (hasImgVisual)
                     {
-                        int maxImgH = S(92);
-                        int maxImgW = textW;
-                        double ratio = Math.Min((double)maxImgW / Math.Max(1, entry.Thumbnail.Width),
-                                                (double)maxImgH / Math.Max(1, entry.Thumbnail.Height));
-                        if (ratio > 1.0) ratio = 1.0;
-                        bodyH = Math.Max(S(48), (int)Math.Round(entry.Thumbnail.Height * ratio));
+                        if (entry.Thumbnail != null)
+                        {
+                            int maxImgH = S(92);
+                            int maxImgW = textW;
+                            double ratio = Math.Min((double)maxImgW / Math.Max(1, entry.Thumbnail.Width),
+                                                    (double)maxImgH / Math.Max(1, entry.Thumbnail.Height));
+                            if (ratio > 1.0) ratio = 1.0;
+                            bodyH = Math.Max(S(48), (int)Math.Round(entry.Thumbnail.Height * ratio));
+                        }
+                        else
+                        {
+                            bodyH = S(82);
+                        }
+                        if (entry.IsImageStack && entry.FilePaths != null && entry.FilePaths.Length > 1)
+                            bodyH += S(6);
                     }
                     else
                     {
@@ -3739,7 +5661,7 @@ namespace ClipboardPinsPanel
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix);
 
             // Small mode badge pill right next to title
-            string badgeText = (_settings.Mode == TriggerMode.WinVThenP) ? "Win+V → P" : "Song song";
+            string badgeText = _settings.FormatHotkey();
             var badgeSize = TextRenderer.MeasureText(g, badgeText, _pillFont);
             int pillW = badgeSize.Width + S(10);
             int pillH = S(18);
@@ -3839,7 +5761,8 @@ namespace ClipboardPinsPanel
                     var lay = _layouts[i];
                     int drawY = _viewportTop + lay.Rect.Top - _scrollOffset;
                     int drawH = lay.Rect.Height;
-                    if (drawY + drawH < _viewportTop || drawY > _viewportBottom) continue;
+                    if (drawY + drawH < _viewportTop) continue;
+                    if (drawY > _viewportBottom) break;
 
                     var r = new Rectangle(lay.Rect.Left, drawY, lay.Rect.Width, drawH);
                     bool isHover = (i == _hoverIndex);
@@ -3883,17 +5806,64 @@ namespace ClipboardPinsPanel
                     int metaH = Math.Max((int)Math.Ceiling(_metaFont.GetHeight(g)) + S(4), S(20));
                     int bodyMaxH = Math.Max(S(18), r.Height - innerPadY * 2 - metaH - S(4));
 
-                    if (lay.Entry.KindTag == "IMG" && lay.Entry.Thumbnail != null)
+                    Bitmap entryThumb = lay.Entry.Thumbnail;
+                    if (entryThumb == null && lay.Entry.KindTag == "IMG" && !string.IsNullOrEmpty(lay.Entry.ThumbPath) && ResolveThumbnail != null)
                     {
-                        double ratio = Math.Min((double)textW / Math.Max(1, lay.Entry.Thumbnail.Width),
-                                                (double)bodyMaxH / Math.Max(1, lay.Entry.Thumbnail.Height));
+                        entryThumb = ResolveThumbnail(lay.Entry);
+                    }
+
+                    bool isMultiStack = (lay.Entry.FilePaths != null && lay.Entry.FilePaths.Length > 1);
+                    if (lay.Entry.KindTag == "IMG" && entryThumb != null)
+                    {
+                        int stackReserve = (isMultiStack && lay.Entry.IsImageStack) ? S(6) : 0;
+                        int availW = Math.Max(S(24), textW - stackReserve);
+                        int availH = Math.Max(S(24), bodyMaxH - stackReserve);
+                        double ratio = Math.Min((double)availW / Math.Max(1, entryThumb.Width),
+                                                (double)availH / Math.Max(1, entryThumb.Height));
                         if (ratio > 1.0) ratio = 1.0;
-                        int iw = Math.Max(S(24), (int)Math.Round(lay.Entry.Thumbnail.Width * ratio));
-                        int ih = Math.Max(S(24), (int)Math.Round(lay.Entry.Thumbnail.Height * ratio));
+                        int iw = Math.Max(S(24), (int)Math.Round(entryThumb.Width * ratio));
+                        int ih = Math.Max(S(24), (int)Math.Round(entryThumb.Height * ratio));
                         var imgRc = new Rectangle(textX, r.Top + innerPadY, iw, ih);
-                        g.DrawImage(lay.Entry.Thumbnail, imgRc);
+
+                        // Stacked paper edges for multi-image copy (e.g. 23 images in folder)
+                        if (isMultiStack && lay.Entry.IsImageStack)
+                        {
+                            var back2 = new Rectangle(imgRc.X + S(6), imgRc.Y + S(6), imgRc.Width, imgRc.Height);
+                            var back1 = new Rectangle(imgRc.X + S(3), imgRc.Y + S(3), imgRc.Width, imgRc.Height);
+                            using (var b2 = new SolidBrush(_theme.ChipBg))
+                            using (var bp = new Pen(_theme.CardBorder, 1f))
+                            {
+                                g.FillRectangle(b2, back2);
+                                g.DrawRectangle(bp, back2);
+                                g.FillRectangle(b2, back1);
+                                g.DrawRectangle(bp, back1);
+                            }
+                        }
+
+                        g.DrawImage(entryThumb, imgRc);
                         using (var ipen = new Pen(_theme.CardBorder, 1f))
                             g.DrawRectangle(ipen, imgRc);
+
+                        // Floating count badge on top-right of image stack
+                        if (isMultiStack && lay.Entry.IsImageStack)
+                        {
+                            string countLabel = (lay.Entry.ImageCount == lay.Entry.FilePaths.Length)
+                                ? (lay.Entry.FilePaths.Length + " ảnh")
+                                : (lay.Entry.FilePaths.Length + " tệp (" + lay.Entry.ImageCount + " ảnh)");
+                            var cSize = TextRenderer.MeasureText(g, countLabel, _pillFont);
+                            int cw = cSize.Width + S(10);
+                            int ch = S(18);
+                            var cRc = new Rectangle(Math.Max(imgRc.Left + S(2), imgRc.Right - cw - S(4)), imgRc.Top + S(4), cw, ch);
+                            using (var cpth = RoundedRect(cRc, S(9)))
+                            using (var cbg = new SolidBrush(Color.FromArgb(215, 20, 20, 24)))
+                            using (var cbd = new Pen(Color.FromArgb(140, 255, 255, 255), 1f))
+                            {
+                                g.FillPath(cbg, cpth);
+                                g.DrawPath(cbd, cpth);
+                            }
+                            TextRenderer.DrawText(g, countLabel, _pillFont, cRc, Color.White,
+                                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                        }
                     }
                     else
                     {
@@ -3903,29 +5873,61 @@ namespace ClipboardPinsPanel
                             TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                     }
 
-                    // Bottom meta row (vertically aligned with card action buttons)
+                    // Bottom meta row (colored type badge + optional mixed/stack pill + time + source app)
                     int btnY = r.Bottom - S(7) - S(20);
                     int tagH = S(16);
                     int metaY = btnY + (S(20) - tagH) / 2;
-                    bool isLinkTag = (lay.Entry.KindTag == "LINK");
-                    var tagSize = TextRenderer.MeasureText(g, lay.Entry.KindTag, _pillFont);
+                    Color tagBg, tagFg;
+                    ClipClassifier.GetBadgeColors(lay.Entry.KindTag, _theme, out tagBg, out tagFg);
+                    string badgeTextCard = string.IsNullOrEmpty(lay.Entry.KindTag) ? "ITEM" : lay.Entry.KindTag;
+                    var tagSize = TextRenderer.MeasureText(g, badgeTextCard, _pillFont);
                     int tagW = tagSize.Width + S(8);
                     var tagRc = new Rectangle(textX, metaY, tagW, tagH);
                     using (var tp = RoundedRect(tagRc, S(4)))
-                    using (var tbr = new SolidBrush(isLinkTag ? _theme.AccentSoft : _theme.ChipBg))
+                    using (var tbr = new SolidBrush(tagBg))
                         g.FillPath(tbr, tp);
-                    TextRenderer.DrawText(g, lay.Entry.KindTag, _pillFont, tagRc, isLinkTag ? _theme.Accent : _theme.TextMuted,
+                    TextRenderer.DrawText(g, badgeTextCard, _pillFont, tagRc, tagFg,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                    string timeStr = lay.Entry.Timestamp.ToLocalTime().ToString("dd/MM HH:mm");
-                    TextRenderer.DrawText(g, timeStr, _metaFont,
-                        new Rectangle(tagRc.Right + S(6), metaY, S(86), tagH),
-                        _theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    int metaX = tagRc.Right + S(5);
+                    if (!string.IsNullOrEmpty(lay.Entry.ShortExtSummary))
+                    {
+                        var exSize = TextRenderer.MeasureText(g, lay.Entry.ShortExtSummary, _pillFont);
+                        int exW = Math.Min(S(98), exSize.Width + S(8));
+                        var exRc = new Rectangle(metaX, metaY, exW, tagH);
+                        using (var ep = RoundedRect(exRc, S(4)))
+                        using (var ebr = new SolidBrush(_theme.ChipBg))
+                            g.FillPath(ebr, ep);
+                        TextRenderer.DrawText(g, lay.Entry.ShortExtSummary, _pillFont, exRc, _theme.TextMuted,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                        metaX = exRc.Right + S(5);
+                    }
+                    else if (isMultiStack && !lay.Entry.IsImageStack)
+                    {
+                        string ft = lay.Entry.FilePaths.Length + " tệp";
+                        var ftSize = TextRenderer.MeasureText(g, ft, _pillFont);
+                        var ftRc = new Rectangle(metaX, metaY, ftSize.Width + S(6), tagH);
+                        using (var fp = RoundedRect(ftRc, S(4)))
+                        using (var fbr = new SolidBrush(_theme.ChipBg))
+                            g.FillPath(fbr, fp);
+                        TextRenderer.DrawText(g, ft, _pillFont, ftRc, _theme.TextMuted,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                        metaX = ftRc.Right + S(5);
+                    }
 
                     // Action buttons (fixed positions: [Copy] [⋯] [↗ URL] [Pin])
                     bool hasUrl = !string.IsNullOrEmpty(lay.Entry.FirstUrl);
                     Rectangle urlRc, pinRc, copyRc, moreRc;
                     GetCardActionRects(r, hasUrl, out urlRc, out pinRc, out copyRc, out moreRc);
+
+                    int metaRightLimit = (isHover || isSel) ? (copyRc.Left - S(4)) : (hasUrl ? urlRc.Left - S(4) : pinRc.Left - S(4));
+                    string metaStr = lay.Entry.Timestamp.ToLocalTime().ToString("HH:mm");
+                    if (!string.IsNullOrEmpty(lay.Entry.SourceApp))
+                        metaStr = metaStr + " · " + lay.Entry.SourceApp;
+                    int metaAvailW = Math.Max(S(20), metaRightLimit - metaX);
+                    TextRenderer.DrawText(g, metaStr, _metaFont,
+                        new Rectangle(metaX, metaY, metaAvailW, tagH),
+                        _theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
                     if (isHover || isSel)
                     {
@@ -4199,6 +6201,12 @@ namespace ClipboardPinsPanel
             if (Program.WM_BROADCAST_TOGGLE != 0 && m.Msg == (int)Program.WM_BROADCAST_TOGGLE)
             {
                 var h = ToggleStandaloneSignal;
+                if (h != null) h();
+                return;
+            }
+            if (m.Msg == Native.WM_CLIPBOARDUPDATE)
+            {
+                var h = ClipboardUpdatedSignal;
                 if (h != null) h();
                 return;
             }
@@ -4485,6 +6493,7 @@ namespace ClipboardPinsPanel
         public const int WM_MBUTTONDOWN = 0x0207;
         public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_MOUSEACTIVATE = 0x0021;
+        public const int WM_CLIPBOARDUPDATE = 0x031D;
         public const int MA_NOACTIVATE = 3;
 
         public const int VK_TAB = 0x09;
@@ -4504,8 +6513,12 @@ namespace ClipboardPinsPanel
         public const int VK_V = 0x56;
         public const int VK_LWIN = 0x5B;
         public const int VK_RWIN = 0x5C;
+        public const int VK_LSHIFT = 0xA0;
+        public const int VK_RSHIFT = 0xA1;
         public const int VK_LCONTROL = 0xA2;
         public const int VK_RCONTROL = 0xA3;
+        public const int VK_LMENU = 0xA4;
+        public const int VK_RMENU = 0xA5;
         public const int VK_OEM_2 = 0xBF;
 
         public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -4554,6 +6567,10 @@ namespace ClipboardPinsPanel
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool AddClipboardFormatListener(IntPtr hwnd);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);

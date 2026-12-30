@@ -1,4 +1,5 @@
-<p align="center"> # Clipboard Pins Panel
+<p align="center"> 
+  # Clipboard Pins Panel
 
 <p align="center">
   <strong>A fast, lightweight, Windows 11 Fluent-style Clipboard History &amp; Pins panel.</strong><br/>

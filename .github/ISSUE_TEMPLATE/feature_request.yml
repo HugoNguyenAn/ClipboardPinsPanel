@@ -1,0 +1,36 @@
+name: Feature Request
+description: Suggest a new feature, hotkey option, or usability improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to make **Clipboard Pins Panel** even better? Tell us about it!
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow are you trying to make faster or easier?
+      placeholder: When I copy ..., I wish I could ...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      placeholder: Describe how you'd like it to behave.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Hotkeys & Mouse Triggers
+        - UI / Theme / DPI Scaling
+        - Clipboard Formats (HTML / Image / Files)
+        - History & Pins Management
+        - Performance & Memory
+        - Documentation
+        - Other

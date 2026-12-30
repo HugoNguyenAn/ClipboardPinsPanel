@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Clipboard Pins Panel Logo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F6CBD"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="cardBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.3"/>
+    </linearGradient>
+    <linearGradient id="cardFront" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.97"/>
+      <stop offset="100%" stop-color="#F0F9FF" stop-opacity="0.93"/>
+    </linearGradient>
+    <linearGradient id="pin" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded Fluent tile -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)"/>
+  <rect x="13" y="13" width="230" height="230" rx="53" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="2"/>
+  <!-- Stacked history cards -->
+  <rect x="64" y="54" width="118" height="142" rx="18" fill="url(#cardBack)" transform="rotate(-7 123 125)"/>
+  <rect x="74" y="58" width="118" height="146" rx="18" fill="url(#cardFront)"/>
+  <!-- Clipboard top clip -->
+  <rect x="106" y="46" width="54" height="22" rx="11" fill="#0F172A" fill-opacity="0.88"/>
+  <circle cx="133" cy="57" r="4" fill="#38BDF8"/>
+  <!-- Content lines -->
+  <rect x="94" y="92" width="76" height="10" rx="5" fill="#0F6CBD" fill-opacity="0.85"/>
+  <rect x="94" y="114" width="58" height="9" rx="4.5" fill="#64748B" fill-opacity="0.45"/>
+  <rect x="94" y="134" width="68" height="9" rx="4.5" fill="#64748B" fill-opacity="0.35"/>
+  <rect x="94" y="156" width="46" height="26" rx="8" fill="#0EA5E9" fill-opacity="0.2"/>
+  <rect x="148" y="156" width="22" height="26" rx="8" fill="#6366F1" fill-opacity="0.2"/>
+  <!-- Amber pushpin badge -->
+  <g transform="translate(174 52)">
+    <circle cx="14" cy="14" r="24" fill="url(#pin)"/>
+    <circle cx="14" cy="14" r="24" fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="2"/>
+    <path d="M10 6 L18 6 L17 13 L21 16 L21 18 L15 18 L15 24 L14 26 L13 24 L13 18 L7 18 L7 16 L11 13 Z" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Clipboard Pins Panel Banner">
+  <defs>
+    <linearGradient id="heroBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="50%" stop-color="#0F1F3A"/>
+      <stop offset="100%" stop-color="#0A2E4D"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="18%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="88%" cy="32%" r="36%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tileGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F6CBD"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="pinGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="22" fill="url(#heroBg)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#glow1)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#glow2)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="21" fill="none" stroke="#38BDF8" stroke-opacity="0.2" stroke-width="2"/>
+
+  <!-- Subtle grid dots -->
+  <g fill="#94A3B8" fill-opacity="0.08">
+    <circle cx="960" cy="60" r="2"/><circle cx="1000" cy="60" r="2"/><circle cx="1040" cy="60" r="2"/><circle cx="1080" cy="60" r="2"/><circle cx="1120" cy="60" r="2"/>
+    <circle cx="960" cy="100" r="2"/><circle cx="1000" cy="100" r="2"/><circle cx="1040" cy="100" r="2"/><circle cx="1080" cy="100" r="2"/><circle cx="1120" cy="100" r="2"/>
+    <circle cx="960" cy="140" r="2"/><circle cx="1000" cy="140" r="2"/><circle cx="1040" cy="140" r="2"/><circle cx="1080" cy="140" r="2"/><circle cx="1120" cy="140" r="2"/>
+    <circle cx="960" cy="180" r="2"/><circle cx="1000" cy="180" r="2"/><circle cx="1040" cy="180" r="2"/><circle cx="1080" cy="180" r="2"/><circle cx="1120" cy="180" r="2"/>
+    <circle cx="960" cy="220" r="2"/><circle cx="1000" cy="220" r="2"/><circle cx="1040" cy="220" r="2"/><circle cx="1080" cy="220" r="2"/><circle cx="1120" cy="220" r="2"/>
+    <circle cx="960" cy="260" r="2"/><circle cx="1000" cy="260" r="2"/><circle cx="1040" cy="260" r="2"/><circle cx="1080" cy="260" r="2"/><circle cx="1120" cy="260" r="2"/>
+  </g>
+
+  <!-- App Icon -->
+  <g transform="translate(76 74)">
+    <rect x="0" y="0" width="172" height="172" rx="40" fill="url(#tileGrad)"/>
+    <rect x="1" y="1" width="170" height="170" rx="39" fill="none" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="2"/>
+    <rect x="38" y="34" width="84" height="102" rx="13" fill="#E0F2FE" fill-opacity="0.4" transform="rotate(-7 80 85)"/>
+    <rect x="46" y="38" width="84" height="104" rx="13" fill="#FFFFFF" fill-opacity="0.96"/>
+    <rect x="69" y="29" width="38" height="16" rx="8" fill="#0F172A" fill-opacity="0.9"/>
+    <circle cx="88" cy="37" r="3" fill="#38BDF8"/>
+    <rect x="60" y="61" width="54" height="7" rx="3.5" fill="#0F6CBD" fill-opacity="0.88"/>
+    <rect x="60" y="77" width="42" height="6.5" rx="3.25" fill="#64748B" fill-opacity="0.45"/>
+    <rect x="60" y="92" width="48" height="6.5" rx="3.25" fill="#64748B" fill-opacity="0.32"/>
+    <rect x="60" y="108" width="32" height="18" rx="6" fill="#0EA5E9" fill-opacity="0.24"/>
+    <rect x="98" y="108" width="16" height="18" rx="6" fill="#6366F1" fill-opacity="0.24"/>
+    <g transform="translate(119 26)">
+      <circle cx="12" cy="12" r="19" fill="url(#pinGrad)"/>
+      <circle cx="12" cy="12" r="19" fill="none" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="1.8"/>
+      <path d="M9 5 L15 5 L14.2 10.8 L17.5 13.5 L17.5 15 L12.8 15 L12.8 20 L12 21.5 L11.2 20 L11.2 15 L6.5 15 L6.5 13.5 L9.8 10.8 Z" fill="#FFFFFF"/>
+    </g>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="292" y="132" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="52" font-weight="700" fill="#F8FAFC" letter-spacing="-0.5">Clipboard Pins Panel</text>
+  <text x="294" y="176" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="22" font-weight="400" fill="#BAE6FD">Windows 11 Fluent Clipboard History &amp; Pins · Native ~172 KB</text>
+
+  <!-- Feature Pills -->
+  <g transform="translate(294 206)" font-family="Segoe UI, sans-serif" font-size="14" font-weight="600">
+    <rect x="0" y="0" width="132" height="32" rx="16" fill="#10B981" fill-opacity="0.18" stroke="#34D399" stroke-opacity="0.45"/>
+    <text x="66" y="21" text-anchor="middle" fill="#6EE7B7">Free Forever</text>
+
+    <rect x="144" y="0" width="152" height="32" rx="16" fill="#0EA5E9" fill-opacity="0.18" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <text x="220" y="21" text-anchor="middle" fill="#7DD3FC">Open Source (MIT)</text>
+
+    <rect x="308" y="0" width="132" height="32" rx="16" fill="#F59E0B" fill-opacity="0.18" stroke="#FBBF24" stroke-opacity="0.45"/>
+    <text x="374" y="21" text-anchor="middle" fill="#FDE68A">100% Offline</text>
+
+    <rect x="452" y="0" width="146" height="32" rx="16" fill="#8B5CF6" fill-opacity="0.18" stroke="#A78BFA" stroke-opacity="0.45"/>
+    <text x="525" y="21" text-anchor="middle" fill="#DDD6FE">Zero Telemetry</text>
+  </g>
+</svg>

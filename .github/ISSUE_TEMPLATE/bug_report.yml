@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a crash, visual issue, hotkey problem, or unexpected behavior.
+title: "[Bug]: "
+labels: ["bug", "needs-repro"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **Clipboard Pins Panel**! Please share the details below so we can fix it fast.
+  - type: input
+    id: version
+    attributes:
+      label: App Version
+      description: Example: v4.3.1
+      placeholder: v4.3.1
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows Version & Display Scaling
+      description: Example: Windows 11 24H2, 1920x1080 @ 150% DPI
+      placeholder: Windows 11 ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Copy ...
+        2. Press Win + Shift + Z ...
+        3. See error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+      placeholder: Describe what you expected to happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log Output (optional)
+      description: If relevant, attach the tail of `%TEMP%\clipboard-pins-panel.log`.
+      render: text

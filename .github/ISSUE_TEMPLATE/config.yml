@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Quick Usage Guide (README)
+    url: https://github.com/HugoNguyenAn/ClipboardPinsPanel#readme
+    about: Read installation instructions, shortcuts, and troubleshooting steps.
+  - name: Download Latest Release
+    url: https://github.com/HugoNguyenAn/ClipboardPinsPanel/releases/latest
+    about: Grab the newest free portable ZIP and SHA-256 checksums.

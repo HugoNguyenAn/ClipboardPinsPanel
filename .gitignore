@@ -1,3 +1,12 @@
 ﻿checkpoints/
 *.pdb
 *.tmp
+*.log
+*.exe
+*.zip
+*.lnk
+.agents/
+.gemini/
+AGENTS.md
+graphify-out/
+.graphifyignore

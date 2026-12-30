@@ -1,6 +1,5 @@
-<p align="center"> 
-  # Clipboard Pins Panel
-</p>
+<h1 align="center">Clipboard Pins Panel</h1>
+
 <p align="center">
   <strong>A fast, lightweight, Windows 11 Fluent-style Clipboard History &amp; Pins panel.</strong><br/>
   <strong>Free Forever · Open Source (MIT) · 100% Offline · Zero Telemetry</strong>
